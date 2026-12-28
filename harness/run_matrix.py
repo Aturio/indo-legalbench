@@ -27,7 +27,7 @@ import statistics
 import tempfile
 import time
 from collections import defaultdict
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -90,6 +90,31 @@ def load_pricing_manifest(pricing_path: Path | str | None = None) -> dict[str, A
     return data
 
 
+def reasoning_tokens_included_in_output(
+    pricing: Mapping[str, Any],
+    *,
+    model_id: str,
+    track: str,
+) -> bool:
+    """Return True when the executor reports ``output_tokens`` inclusive of ``reasoning_tokens``.
+
+    - LiteLLM tracks (``closed``, ``web``, ``mcp``) read OpenAI-compatible
+      ``completion_tokens``, which includes ``completion_tokens_details.reasoning_tokens``
+      for OpenAI, Gemini, and Anthropic models.
+    - Track 2N (``web_native``) uses native provider SDKs:
+      * Google GenAI SDK reports ``candidates_token_count`` (visible) and
+        ``thoughts_token_count`` (reasoning) disjointly -> ``False``.
+      * OpenAI Responses API ``output_tokens`` includes
+        ``output_tokens_details.reasoning_tokens`` -> ``True``.
+      * Anthropic Messages API reports ``output_tokens`` inclusive (``reasoning_tokens=0``) -> ``True``.
+    """
+    if track == "web_native":
+        m = pricing.get("models", {}).get(model_id, {})
+        provider = str(m.get("native_search_provider") or m.get("provider") or "").lower()
+        return provider != "google"
+    return True
+
+
 def compute_trial_costs(
     pricing: dict[str, Any],
     *,
@@ -102,8 +127,15 @@ def compute_trial_costs(
     search_calls: int = 0,
     mcp_calls: int = 0,
     search_provider: str = "tavily",
+    reasoning_included_in_output: bool = False,
 ) -> dict[str, float]:
-    """Compute exact LLM token USD, search tool USD, All-In USD, and MCP sensitivity USD."""
+    """Compute exact LLM token USD, search tool USD, All-In USD, and MCP sensitivity USD.
+
+    Set ``reasoning_included_in_output=True`` when ``output_tokens`` already includes
+    ``reasoning_tokens`` (e.g., LiteLLM ``completion_tokens`` or OpenAI Responses API
+    ``output_tokens``) so reasoning tokens are never double-counted while still billing
+    visible and reasoning tokens at their respective per-1M rates.
+    """
     models = pricing["models"]
     search_tools = pricing["search_tools"]
     if model_id not in models:
@@ -114,11 +146,14 @@ def compute_trial_costs(
     uncached_input = max(0, int(input_tokens) - safe_cached)
     safe_output = max(0, int(output_tokens))
     safe_reasoning = max(0, int(reasoning_tokens))
+    visible_output = (
+        max(0, safe_output - safe_reasoning) if reasoning_included_in_output else safe_output
+    )
 
     llm_token_usd = (
         uncached_input * float(m["input_per_1m"])
         + safe_cached * float(m["cached_input_per_1m"])
-        + safe_output * float(m["output_per_1m"])
+        + visible_output * float(m["output_per_1m"])
         + safe_reasoning * float(m["reasoning_per_1m"])
     ) / 1_000_000.0
 
@@ -758,6 +793,7 @@ class TrialCheckpointRecord(BaseModel):
     cached_input_tokens: int = 0
     output_tokens: int = 0
     reasoning_tokens: int = 0
+    reasoning_included_in_output: bool | None = None
     tool_calls_used: int = 0
     search_calls: int = 0
     llm_token_usd: float = 0.0
@@ -1004,6 +1040,7 @@ class ExecutedTrialOutcome:
     cached_input_tokens: int = 0
     output_tokens: int = 0
     reasoning_tokens: int = 0
+    reasoning_included_in_output: bool | None = None
     tool_calls_used: int = 0
     search_calls: int = 0
     fetched_urls: list[str] = Field(default_factory=list)  # type: ignore[assignment]
@@ -1076,6 +1113,7 @@ async def _default_trial_executor(
             cached_input_tokens=tb.cached_input_tokens,
             output_tokens=tb.output_tokens,
             reasoning_tokens=tb.reasoning_tokens,
+            reasoning_included_in_output=(provider != "google"),
             tool_calls_used=res.search_calls,
             search_calls=res.search_calls,
             fetched_urls=[r.url for r in res.grounding_records],
@@ -1122,6 +1160,7 @@ async def _default_trial_executor(
         cached_input_tokens=tb.cached_input_tokens,
         output_tokens=tb.output_tokens,
         reasoning_tokens=tb.reasoning_tokens,
+        reasoning_included_in_output=True,
         tool_calls_used=res.tool_calls_used,
         search_calls=res.search_calls,
         fetched_urls=fetched_urls,
@@ -1316,6 +1355,15 @@ async def run_evaluation_matrix(
             )
             rw = ver_res.reward
 
+            reasoning_included = (
+                outcome.reasoning_included_in_output
+                if outcome.reasoning_included_in_output is not None
+                else reasoning_tokens_included_in_output(
+                    pricing,
+                    model_id=model_id,
+                    track=track,
+                )
+            )
             costs = compute_trial_costs(
                 pricing,
                 model_id=model_id,
@@ -1327,6 +1375,7 @@ async def run_evaluation_matrix(
                 search_calls=outcome.search_calls,
                 mcp_calls=outcome.tool_calls_used if track == "mcp" else 0,
                 search_provider=search_provider,
+                reasoning_included_in_output=reasoning_included,
             )
 
             detected_contam = sorted(
