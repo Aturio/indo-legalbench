@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -336,11 +337,41 @@ _PERKARA_QUERY_RE = re.compile(
 )
 
 _PASAL_PREFIX_RE = re.compile(
-    r"\bpasal\s+(\d+[A-Za-z]?|[IVXLCDM]+)"
+    r"\bpasal\s+(\d+[A-Za-z]{0,2}|[IVXLCDM]+)"
     r"(?:\s+ayat\s*\(?(\d+)\)?)?"
     r"(?:\s+huruf\s+([a-z]))?",
     re.IGNORECASE,
 )
+
+_ALNUM_ARTICLE_TOKEN_RE = re.compile(
+    r"(?<![a-z0-9])(?:pasal\s+)?(\d+[a-z]{1,2})(?![a-z0-9])",
+    re.IGNORECASE,
+)
+
+_WITHIN_LAW_NODE_TYPE_WEIGHTS: dict[str, float] = {
+    "pasal": 1.45,
+    "ayat": 1.38,
+    "angka": 1.32,
+    "huruf": 1.28,
+    "butir": 1.25,
+    "penjelasan_pasal": 1.15,
+    "amar": 1.20,
+    "pertimbangan": 1.10,
+    "dissent": 1.05,
+    "lampiran": 1.00,
+    "penjelasan_umum": 0.90,
+    "penjelasan": 0.90,
+    "bab": 0.65,
+    "bagian": 0.65,
+    "paragraf": 0.65,
+    "penutup": 0.50,
+    "menimbang": 0.30,
+    "mengingat": 0.30,
+    "pembukaan": 0.25,
+    "konsiderans": 0.25,
+    "preamble": 0.25,
+    "judul": 0.25,
+}
 
 _UUD_QUERY_RE = re.compile(
     r"\b(?:uud(?:\s+nri)?|undang[\-\s]?undang\s+dasar(?:\s+negara\s+republik\s+indonesia)?)"
@@ -745,9 +776,12 @@ class SqliteFts5SearchBackend:
         self.db_path = Path(db_path).resolve()
         if not self.db_path.exists():
             raise FileNotFoundError(f"Retrieval snapshot not found: {self.db_path}")
-        uri = f"file:{quote(str(self.db_path))}?mode=ro&immutable=1"
-        self._conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
+        self._uri = f"file:{quote(str(self.db_path))}?mode=ro&immutable=1"
+        self._local = threading.local()
+        self._conn_lock = threading.Lock()
+        self._conns: list[sqlite3.Connection] = []
+        # Open initial connection on constructing thread to validate snapshot & discover schema
+        self._get_conn()
         self._tables = self._discover_tables()
         self._work_cols = self._discover_columns("works")
         self._node_cols = self._discover_columns("document_nodes")
@@ -768,6 +802,20 @@ class SqliteFts5SearchBackend:
         self._node_label_col = "label" if "label" in self._node_cols else "heading"
         self._node_order_col = "order_index" if "order_index" in self._node_cols else "sort_order"
         self._consolidated_work_ids = self._load_consolidated_work_ids()
+
+    def _get_conn(self) -> sqlite3.Connection:
+        conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = sqlite3.connect(self._uri, uri=True, check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            self._local.conn = conn
+            with self._conn_lock:
+                self._conns.append(conn)
+        return conn
+
+    @property
+    def _conn(self) -> sqlite3.Connection:
+        return self._get_conn()
 
     def _discover_tables(self) -> set[str]:
         rows = self._conn.execute(
@@ -792,11 +840,20 @@ class SqliteFts5SearchBackend:
         return {int(r["work_id"]) for r in rows}
 
     def close(self) -> None:
-        self._conn.close()
+        with self._conn_lock:
+            conns = list(self._conns)
+            self._conns.clear()
+        for c in conns:
+            try:
+                c.close()
+            except sqlite3.Error:
+                pass
+        if hasattr(self._local, "conn"):
+            self._local.conn = None
 
     @property
     def connection(self) -> sqlite3.Connection:
-        return self._conn
+        return self._get_conn()
 
     @property
     def tables(self) -> set[str]:
@@ -961,6 +1018,53 @@ class SqliteFts5SearchBackend:
         ).fetchall()
         return [self._row_to_dict(r) for r in rows]
 
+    @staticmethod
+    def _article_token_regex(token: str) -> re.Pattern[str]:
+        """Match an article token (e.g. '60B' or '60 B') with strict alphanumeric boundaries."""
+        t = token.strip().upper()
+        m = re.fullmatch(r"(\d+)([A-Z]+)", t)
+        if m:
+            return re.compile(
+                rf"(?<![A-Za-z0-9]){re.escape(m.group(1))}\s*{re.escape(m.group(2))}(?![A-Za-z0-9])",
+                re.IGNORECASE,
+            )
+        return re.compile(rf"(?<![A-Za-z0-9]){re.escape(t)}(?![A-Za-z0-9])", re.IGNORECASE)
+
+    @classmethod
+    def _embedded_pasal_def_score(cls, text: str, token: str) -> float:
+        """Score whether ``text`` defines (vs merely mentions) an embedded ``Pasal <token>``."""
+        if not text or not token:
+            return 0.0
+        t = token.strip().upper()
+        m = re.fullmatch(r"(\d+)([A-Z]+)", t)
+        tok_pat = (
+            rf"{re.escape(m.group(1))}\s*{re.escape(m.group(2))}"
+            if m
+            else re.escape(t)
+        )
+        # Strongest signal: standalone/line-start "Pasal 60B" heading
+        if re.search(
+            rf"(?:^|\n)\s*[\"'“”‘’]?\s*Pasal\s+{tok_pat}(?![A-Za-z0-9])(?:\s*$|\s*\n|\s*\(1\)|\s+[A-Z])",
+            text,
+            re.IGNORECASE,
+        ):
+            return 80.0
+        # Amending-clause intro ("disisipkan ... Pasal 60B" / "Pasal 60B diubah/berbunyi")
+        if re.search(
+            rf"(?:disisipkan|ditambahkan|diubah|dihapus)[^\n]{{0,160}}\bPasal\s+{tok_pat}(?![A-Za-z0-9])"
+            rf"|\bPasal\s+{tok_pat}(?![A-Za-z0-9])\s+(?:diubah|dihapus|disisipkan|ditambahkan|sehingga\s+berbunyi|berbunyi\s+sebagai\s+berikut)",
+            text,
+            re.IGNORECASE,
+        ):
+            return 60.0
+        # Explicit "Pasal <token>" occurrence
+        if re.search(rf"\bPasal\s+{tok_pat}(?![A-Za-z0-9])", text, re.IGNORECASE):
+            return 25.0
+        # Bare alphanumeric token (e.g. "60B")
+        if cls._article_token_regex(t).search(text):
+            return 15.0
+        return 0.0
+
     def _find_pasal_node(
         self, work_id: int, pasal: str, ayat: str | None = None
     ) -> dict[str, Any] | None:
@@ -980,7 +1084,31 @@ class SqliteFts5SearchBackend:
             (work_id, pasal.upper()),
         ).fetchone()
         if not row:
-            return None
+            # Fallback: embedded inserted/amended article inside an amending clause (e.g. Pasal I angka 13)
+            all_rows = self._conn.execute(
+                f"""
+                SELECT * FROM document_nodes
+                WHERE work_id = ? {del_clause}
+                ORDER BY {ord_col} ASC, id ASC
+                LIMIT 5000
+                """,
+                (work_id,),
+            ).fetchall()
+            best_node: dict[str, Any] | None = None
+            best_score = 0.0
+            for r in all_rows:
+                cand = self._row_to_dict(r)
+                nt = str(cand.get("node_type") or "").lower()
+                if nt not in ("angka", "pasal", "huruf", "ayat", "butir"):
+                    continue
+                def_score = self._embedded_pasal_def_score(str(cand.get("content_text") or ""), pasal)
+                if def_score >= 60.0:
+                    # Prefer tighter angka nodes over outer Pasal I containers
+                    rank_score = def_score + (10.0 if nt == "angka" else 0.0)
+                    if rank_score > best_score:
+                        best_score = rank_score
+                        best_node = cand
+            return best_node
         d = self._row_to_dict(row)
         if ayat:
             child = self._conn.execute(
@@ -1009,6 +1137,91 @@ class SqliteFts5SearchBackend:
             return ""
         return " OR ".join(f'"{t}"' for t in dict.fromkeys(safe))
 
+    def _format_within_law_pasal_label(
+        self,
+        node: dict[str, Any],
+        nodes_by_id: dict[int, dict[str, Any]],
+        *,
+        matched_alnum: str | None = None,
+    ) -> str | None:
+        nt = str(node.get("node_type") or "").strip().lower()
+        node_num = str(node.get("node_number") or node.get("number") or "").strip()
+        label = str(node.get("label") or node.get("heading") or "").strip()
+
+        def _ancestor_by_type(target_type: str) -> dict[str, Any] | None:
+            cur_pid = node.get("parent_id")
+            depth = 0
+            while cur_pid is not None and depth < 6:
+                parent = nodes_by_id.get(int(cur_pid))
+                if parent is None:
+                    break
+                if str(parent.get("node_type") or "").strip().lower() == target_type:
+                    return parent
+                cur_pid = parent.get("parent_id")
+                depth += 1
+            return None
+
+        base: str | None = None
+        if nt == "pasal" and node_num:
+            base = f"Pasal {node_num}"
+        elif nt == "ayat" and node_num:
+            parent_p = _ancestor_by_type("pasal")
+            if parent_p and parent_p.get("node_number"):
+                base = f"Pasal {str(parent_p['node_number']).strip()} ayat ({node_num})"
+            else:
+                base = label or f"Ayat ({node_num})"
+        elif nt == "angka" and node_num:
+            parent_p = _ancestor_by_type("pasal")
+            if parent_p and parent_p.get("node_number"):
+                base = f"Pasal {str(parent_p['node_number']).strip()} angka {node_num}"
+            else:
+                base = label or f"Angka {node_num}"
+        elif nt == "huruf" and node_num:
+            parent_p = _ancestor_by_type("pasal")
+            parent_a = _ancestor_by_type("ayat")
+            if parent_p and parent_p.get("node_number"):
+                p_str = f"Pasal {str(parent_p['node_number']).strip()}"
+                if parent_a and parent_a.get("node_number"):
+                    base = f"{p_str} ayat ({str(parent_a['node_number']).strip()}) huruf {node_num}"
+                else:
+                    base = f"{p_str} huruf {node_num}"
+            else:
+                base = label or f"Huruf {node_num}"
+        elif nt == "penjelasan_pasal" and node_num:
+            base = f"Penjelasan Pasal {node_num}"
+        else:
+            base = label or node_num or None
+
+        if matched_alnum:
+            tag = f"Pasal {matched_alnum}"
+            if base and tag.casefold() not in base.casefold():
+                return f"{base} ({tag})"
+            return base or tag
+        return base
+
+    def _hydrate_ancestors(
+        self, work_id: int, nodes: list[dict[str, Any]], nodes_by_id: dict[int, dict[str, Any]]
+    ) -> None:
+        del_clause = "AND COALESCE(is_deleted, 0) = 0" if "is_deleted" in self._node_cols else ""
+        for _ in range(4):
+            missing_pids = sorted({
+                int(n["parent_id"])
+                for n in list(nodes_by_id.values()) + nodes
+                if n.get("parent_id") is not None and int(n["parent_id"]) not in nodes_by_id
+            })
+            if not missing_pids:
+                break
+            ph = ",".join("?" for _ in missing_pids)
+            rows = self._conn.execute(
+                f"SELECT * FROM document_nodes WHERE work_id = ? AND id IN ({ph}) {del_clause}",
+                [work_id, *missing_pids],
+            ).fetchall()
+            if not rows:
+                break
+            for r in rows:
+                d = self._row_to_dict(r)
+                nodes_by_id[int(d["id"])] = d
+
     def _within_law_search(
         self,
         work: dict[str, Any],
@@ -1022,78 +1235,183 @@ class SqliteFts5SearchBackend:
         expanded_q, _, token_equiv = expand_legal_synonyms(topic_query)
         orig_tokens = _content_tokens(topic_query)
         all_tokens = _content_tokens(expanded_q)
-        if not all_tokens and not pasal_hint:
+        alnum_tokens = list(
+            dict.fromkeys(m.group(1).upper() for m in _ALNUM_ARTICLE_TOKEN_RE.finditer(topic_query))
+        )
+        if pasal_hint is None and alnum_tokens:
+            pasal_hint = alnum_tokens[0]
+        if not all_tokens and not pasal_hint and not alnum_tokens:
             return []
 
-        candidates: list[tuple[float, dict[str, Any]]] = []
+        candidates_by_id: dict[int, tuple[float, dict[str, Any], str | None]] = {}
+        nodes_by_id: dict[int, dict[str, Any]] = {}
         del_clause = "AND COALESCE(n.is_deleted, 0) = 0" if "is_deleted" in self._node_cols else ""
         ord_col = self._node_order_col
 
+        # 1. Scoped FTS5 search filtered by work_id directly so common terms in large
+        #    corpora never get starved out by a global top-K cutoff.
         if self._nodes_fts_table and all_tokens:
-            fts_q = self._build_fts_or_query(all_tokens)
-            if fts_q:
-                fts_tbl = self._nodes_fts_table
-                jcol = self._nodes_fts_join_col
-                rows = self._conn.execute(
+            fts_tbl = self._nodes_fts_table
+            jcol = self._nodes_fts_join_col
+            fts_and_q = " AND ".join(f'"{t}"' for t in orig_tokens[:8] if re.fullmatch(r"[a-z0-9]+", t))
+            fts_or_q = self._build_fts_or_query(all_tokens)
+            has_fts_wid = "work_id" in self._nodes_fts_cols
+
+            def _run_scoped_fts(match_expr: str, lim: int) -> list[sqlite3.Row]:
+                if not match_expr:
+                    return []
+                if has_fts_wid:
+                    return self._conn.execute(
+                        f"""
+                        SELECT n.*, f.rank AS rank
+                        FROM (
+                            SELECT {jcol} AS node_id, rank
+                            FROM {fts_tbl}
+                            WHERE {fts_tbl} MATCH ?
+                              AND work_id = ?
+                            ORDER BY rank ASC
+                            LIMIT ?
+                        ) f
+                        JOIN document_nodes n ON n.id = f.node_id
+                        WHERE n.work_id = ?
+                          {del_clause}
+                        ORDER BY f.rank ASC
+                        LIMIT ?
+                        """,
+                        (match_expr, work_id, lim, work_id, lim),
+                    ).fetchall()
+                return self._conn.execute(
                     f"""
                     SELECT n.*, f.rank AS rank
-                    FROM (
-                        SELECT {jcol} AS node_id, rank
-                        FROM {fts_tbl}
-                        WHERE {fts_tbl} MATCH ?
-                        ORDER BY rank ASC
-                        LIMIT ?
-                    ) f
-                    JOIN document_nodes n ON n.id = f.node_id
-                    WHERE n.work_id = ?
+                    FROM {fts_tbl} f
+                    JOIN document_nodes n ON n.id = f.{jcol}
+                    WHERE {fts_tbl} MATCH ?
+                      AND n.work_id = ?
                       {del_clause}
                     ORDER BY f.rank ASC
                     LIMIT ?
                     """,
-                    (fts_q, max(limit * 10, 200), work_id, max(limit * 4, 40)),
+                    (match_expr, work_id, lim),
                 ).fetchall()
-                for r in rows:
-                    d = self._row_to_dict(r)
-                    bm25_score = max(0.01, -float(d.get("rank") or 0.0))
-                    candidates.append((bm25_score, d))
 
-        if not candidates:
-            # Fallback scan over work's nodes (small per-work set)
+            fts_rows = _run_scoped_fts(fts_and_q, max(limit * 4, 40)) if fts_and_q else []
+            if len(fts_rows) < max(limit * 2, 20) and fts_or_q and fts_or_q != fts_and_q:
+                seen_fts = {int(r["id"]) for r in fts_rows}
+                for r in _run_scoped_fts(fts_or_q, max(limit * 5, 60)):
+                    if int(r["id"]) not in seen_fts:
+                        fts_rows.append(r)
+                        seen_fts.add(int(r["id"]))
+
+            for r in fts_rows:
+                d = self._row_to_dict(r)
+                nid = int(d["id"])
+                nodes_by_id[nid] = d
+                bm25_score = max(0.05, -float(d.get("rank") or 0.0))
+                candidates_by_id[nid] = (bm25_score, d, None)
+
+        # 2. Direct node scan fallback when FTS returned 0 hits OR when querying an
+        #    alphanumeric/explicit article token (e.g. "60B" / "Pasal 60B") so inserted
+        #    articles embedded inside amending clauses like Pasal I angka 13 are found
+        #    reliably on the first call.
+        need_direct_scan = (not candidates_by_id) or bool(alnum_tokens) or bool(pasal_hint)
+        if need_direct_scan:
             rows = self._conn.execute(
                 f"""
                 SELECT * FROM document_nodes n
                 WHERE n.work_id = ? {del_clause}
                 ORDER BY {ord_col} ASC, id ASC
-                LIMIT 2000
+                LIMIT 5000
                 """,
                 (work_id,),
             ).fetchall()
+            article_targets = list(
+                dict.fromkeys(([pasal_hint] if pasal_hint else []) + alnum_tokens)
+            )
             for r in rows:
                 d = self._row_to_dict(r)
-                hay = f"{d.get('label') or ''} {d.get('content_text') or ''}".casefold()
-                hits_count = sum(1 for t in all_tokens if t in hay)
-                if hits_count > 0:
-                    candidates.append((float(hits_count), d))
+                nid = int(d["id"])
+                nodes_by_id[nid] = d
+                nt = str(d.get("node_type") or "").strip().lower()
+                node_num = str(d.get("node_number") or "").strip().upper()
+                label_text = str(d.get("label") or "")
+                body_text = str(d.get("content_text") or "")
+                hay = f"{label_text}\n{body_text}"
+                hay_low = hay.casefold()
+
+                direct_score = 0.0
+                matched_alnum: str | None = None
+
+                # Exact top-level Pasal node match
+                if pasal_hint and nt == "pasal" and node_num == pasal_hint.upper():
+                    direct_score = max(direct_score, 120.0)
+
+                # Alphanumeric / explicit article regex & embedded definition match
+                for tok in article_targets:
+                    def_s = self._embedded_pasal_def_score(hay, tok)
+                    if def_s > 0.0:
+                        direct_score = max(direct_score, def_s)
+                        if tok in alnum_tokens:
+                            matched_alnum = tok
+
+                # Keyword substring fallback when FTS returned 0 hits
+                if not candidates_by_id and all_tokens:
+                    kw_hits = sum(1 for t in all_tokens if t in hay_low)
+                    if kw_hits > 0:
+                        direct_score = max(direct_score, float(kw_hits) * 2.0)
+
+                if direct_score > 0.0:
+                    prev = candidates_by_id.get(nid)
+                    if prev is None:
+                        candidates_by_id[nid] = (direct_score, d, matched_alnum)
+                    else:
+                        candidates_by_id[nid] = (
+                            prev[0] + direct_score,
+                            d,
+                            matched_alnum or prev[2],
+                        )
+
+        if not candidates_by_id:
+            return []
+
+        # Hydrate parent chain so ayat/angka/huruf hits display full Pasal citations
+        cand_nodes = [entry[1] for entry in candidates_by_id.values()]
+        self._hydrate_ancestors(work_id, cand_nodes, nodes_by_id)
+
+        highlight_terms = (
+            [f"Pasal {t}" for t in alnum_tokens]
+            + alnum_tokens
+            + ([f"Pasal {pasal_hint}"] if pasal_hint else [])
+            + all_tokens
+        )
 
         scored: list[SearchHit] = []
-        num_col = "node_number" if "node_number" in self._node_cols else "number"
-        for base_score, node in candidates:
+        for nid, (base_score, node, matched_alnum) in candidates_by_id.items():
+            nt = str(node.get("node_type") or "").strip().lower()
+            node_num = str(node.get("node_number") or "").strip() or None
             text = str(node.get("content_text") or "")
             label = str(node.get("label") or "")
             hay_tokens = set(_tokenize_words(f"{label} {text}"))
             cov = self._token_coverage(orig_tokens, token_equiv, hay_tokens)
-            if orig_tokens and cov < 0.34 and not (
-                pasal_hint and str(node.get(num_col) or "").upper() == pasal_hint.upper()
-            ):
+
+            exact_article_match = bool(
+                matched_alnum
+                or (pasal_hint and nt == "pasal" and node_num and node_num.upper() == pasal_hint.upper())
+                or (pasal_hint and self._embedded_pasal_def_score(f"{label}\n{text}", pasal_hint) >= 25.0)
+            )
+            if orig_tokens and cov < 0.34 and not exact_article_match:
                 continue
-            score = base_score * (1.0 + cov)
-            node_num = str(node.get(num_col) or "").strip() or None
-            if pasal_hint and node_num and node_num.upper() == pasal_hint.upper():
-                score += 50.0
-            pasal_label = (
-                f"Pasal {node_num}"
-                if str(node.get("node_type") or "").lower() == "pasal" and node_num
-                else (label or node_num)
+
+            type_w = _WITHIN_LAW_NODE_TYPE_WEIGHTS.get(nt, 1.0)
+            score = base_score * (1.0 + cov) * type_w
+            if pasal_hint and nt == "pasal" and node_num and node_num.upper() == pasal_hint.upper():
+                score += 60.0
+            elif matched_alnum and nt in ("angka", "pasal", "huruf", "ayat"):
+                # Prefer specific angka over outer Pasal container when both contain the token
+                if nt == "angka":
+                    score += 15.0
+
+            pasal_label = self._format_within_law_pasal_label(
+                node, nodes_by_id, matched_alnum=matched_alnum
             )
             scored.append(
                 SearchHit(
@@ -1106,10 +1424,10 @@ class SqliteFts5SearchBackend:
                     status=self._work_status(work),
                     status_certain=self._work_status_certain(work),
                     frbr_uri=work.get("frbr_uri"),
-                    node_id=int(node["id"]),
-                    node_type=str(node.get("node_type") or ""),
+                    node_id=nid,
+                    node_type=nt or None,
                     pasal=pasal_label,
-                    snippet=make_bounded_snippet(text or label, all_tokens, SNIPPET_MAX_CHARS),
+                    snippet=make_bounded_snippet(text or label, highlight_terms, SNIPPET_MAX_CHARS),
                     score=round(score, 4),
                     match_source=match_source,
                     has_consolidation=work_id in self._consolidated_work_ids,

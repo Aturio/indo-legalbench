@@ -24,6 +24,7 @@ import json
 import os
 import re
 import sqlite3
+import threading
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -114,6 +115,142 @@ _CROSS_REF_RE = re.compile(
     r"(?:\s+(?:Undang-Undang|UU|Peraturan\s+Pemerintah|PP|Perpres)\s+(?:Nomor|No\.?)\s*(\d+)\s+Tahun\s+(\d{4}))?",
     re.IGNORECASE,
 )
+
+# R3/CITE parity with apps/mcp-server/server.py — identifies the law an amendment title
+# actually amends (searches for "nomor <n> tahun <yyyy>" AFTER "perubahan").
+_AMENDMENT_CITE_RE = re.compile(
+    r"perubahan.*?nomor\s+0*(\d+)\s+tahun\s+(\d{4})",
+    re.IGNORECASE,
+)
+
+_NON_SUBORDINATE_REG_TYPES: frozenset[str] = frozenset({
+    "UUD",
+    "TAP_MPR",
+    "UU",
+    "PERPPU",
+    "PUTUSAN_MK",
+    "PUTUSAN_MA",
+})
+_UPSTREAM_PARENT_WARNINGS_MAX = 3
+
+_PARTIAL_REPEAL_NOTE_RE = re.compile(
+    r"partial[_\s]?repeal|sebagian\s+dicabut|dicabut\s+sebagian|pencabutan\s+sebagian",
+    re.IGNORECASE,
+)
+
+_CROSS_REF_PREFIX_RE = re.compile(
+    r"(?:sebagaimana\s+dimaksud\s+(?:dalam|pada)|dimaksud\s+(?:dalam|pada)|"
+    r"berdasarkan|sesuai\s+dengan(?:\s+ketentuan)?|ketentuan\s+dalam)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _cite_amended_law(title: str | None) -> tuple[str, int] | None:
+    """Extract (number, year) that an amendment title claims to amend, or None."""
+    if not title:
+        return None
+    match = _AMENDMENT_CITE_RE.search(str(title))
+    if not match:
+        return None
+    number = match.group(1).lstrip("0") or "0"
+    return number, int(match.group(2))
+
+
+def _normalize_subject_number(number: Any) -> str | None:
+    """Normalize a subject work's number for R3 amender identity comparison."""
+    if number is None:
+        return None
+    text = str(number).strip()
+    if not text:
+        return None
+    return text.lstrip("0") or "0"
+
+
+def _normalize_subject_year(year: Any) -> int | None:
+    """Coerce a subject work's year to int for R3 amender identity comparison."""
+    if year is None or isinstance(year, bool):
+        return None
+    try:
+        return int(year)
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_genuine_amender(
+    amender_title: str | None,
+    subject_number: Any,
+    subject_year: Any,
+) -> bool:
+    """R3 parity with apps/mcp-server/server.py: does this edge actually amend THIS work?
+
+    Fail-safe (returns True) whenever identity cannot be established (unparseable
+    amender title, missing subject number, or missing/uncoercible subject year).
+    Drops the edge only when the amender title cites a DIFFERENT (number, year).
+    """
+    cited = _cite_amended_law(amender_title)
+    if cited is None:
+        return True
+    subj_number = _normalize_subject_number(subject_number)
+    if subj_number is None:
+        return True
+    subj_year = _normalize_subject_year(subject_year)
+    if subj_year is None:
+        return True
+    cited_number, cited_year = cited
+    return cited_number == subj_number and cited_year == subj_year
+
+
+def _is_implementing_regulation_type(reg_type: str | None) -> bool:
+    """Return True for subordinate regulation types (mirrors server.py exclusion list)."""
+    rt = str(reg_type or "").strip().upper()
+    if not rt:
+        return False
+    return rt not in _NON_SUBORDINATE_REG_TYPES
+
+
+def _coerce_optional_positive_int(
+    value: int | str | None,
+    *,
+    field_name: str,
+    error_code: str,
+    suggestion: str,
+) -> tuple[int | None, dict[str, Any] | None]:
+    """Coerce an optional int | str numeric ID parameter (0 / '' -> None)."""
+    if value is None:
+        return None, None
+    if isinstance(value, bool):
+        return None, _make_error(
+            error_code=error_code,
+            message=f"{field_name} must be a positive integer (got {value!r}).",
+            suggestion=suggestion,
+        )
+    if isinstance(value, int):
+        if value == 0:
+            return None, None
+        if value < 0:
+            return None, _make_error(
+                error_code=error_code,
+                message=f"{field_name} must be a positive integer (got {value}).",
+                suggestion=suggestion,
+            )
+        return value, None
+    text = str(value).strip()
+    if not text or text == "0":
+        return None, None
+    if re.fullmatch(r"-?\d+", text):
+        parsed = int(text)
+        if parsed <= 0:
+            return None, _make_error(
+                error_code=error_code,
+                message=f"{field_name} must be a positive integer (got {value!r}).",
+                suggestion=suggestion,
+            )
+        return parsed, None
+    return None, _make_error(
+        error_code=error_code,
+        message=f"{field_name} must be a positive integer (got {value!r}).",
+        suggestion=suggestion,
+    )
 
 _PART_ALIASES: dict[str, str] = {
     "menimbang": "menimbang",
@@ -288,7 +425,7 @@ class PasalFrozenMirror:
             self._owns_backend = True
             self._owns_sqlite = False
 
-        self._conn: sqlite3.Connection = self._sqlite_backend.connection
+        self._lock = threading.RLock()
         self._tables: set[str] = self._sqlite_backend.tables
         self._work_cols = self._discover_columns("works")
         self._node_cols = self._discover_columns("document_nodes")
@@ -302,6 +439,10 @@ class PasalFrozenMirror:
         self._node_label_col = "label" if "label" in self._node_cols else "heading"
         self._node_order_col = "order_index" if "order_index" in self._node_cols else "sort_order"
 
+    @property
+    def _conn(self) -> sqlite3.Connection:
+        return self._sqlite_backend.connection
+
     def _discover_columns(self, table: str) -> set[str]:
         if table not in self._tables:
             return set()
@@ -309,19 +450,21 @@ class PasalFrozenMirror:
         return {str(r["name"]) for r in rows}
 
     def close(self) -> None:
-        if self._owns_backend:
-            self._backend.close()
-        elif getattr(self, "_owns_sqlite", False):
-            self._sqlite_backend.close()
+        with self._lock:
+            if self._owns_backend:
+                self._backend.close()
+            elif getattr(self, "_owns_sqlite", False):
+                self._sqlite_backend.close()
 
     def health_info(self) -> dict[str, Any]:
-        count = int(self._conn.execute("SELECT COUNT(*) FROM works").fetchone()[0])
-        return {
-            "status": "ok",
-            "works_count": count,
-            "snapshot": self.db_path.name,
-            "mode": "frozen_ro_immutable",
-        }
+        with self._lock:
+            count = int(self._conn.execute("SELECT COUNT(*) FROM works").fetchone()[0])
+            return {
+                "status": "ok",
+                "works_count": count,
+                "snapshot": self.db_path.name,
+                "mode": "frozen_ro_immutable",
+            }
 
     # --- Internal DB helpers ------------------------------------------------
 
@@ -514,7 +657,11 @@ class PasalFrozenMirror:
         self, raw_ref: int | str
     ) -> tuple[dict[str, Any] | None, list[dict[str, Any]], str]:
         """Resolve a single law_id/citation/alias/perkara/URL -> (work, candidates, method)."""
+        if isinstance(raw_ref, bool):
+            return (None, [], "invalid_law_id")
         if isinstance(raw_ref, int):
+            if raw_ref <= 0:
+                return (None, [], "invalid_law_id")
             w = self._fetch_work_by_id(raw_ref)
             return (w, [], "law_id") if w else (None, [], "law_id")
 
@@ -522,9 +669,12 @@ class PasalFrozenMirror:
         if not ref_str:
             return (None, [], "empty")
 
-        # Pure integer string
+        # Pure integer string (including MK numeric work_id strings like "656760")
         if ref_str.isdigit():
-            w = self._fetch_work_by_id(int(ref_str))
+            wid = int(ref_str)
+            if wid <= 0:
+                return (None, [], "invalid_law_id")
+            w = self._fetch_work_by_id(wid)
             return (w, [], "law_id") if w else (None, [], "law_id")
 
         # FRBR URI
@@ -587,15 +737,26 @@ class PasalFrozenMirror:
         self, law: int | str
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         """Resolve ``law`` param or return a typed v2 error envelope."""
-        if isinstance(law, int) and law <= 0:
+        if isinstance(law, bool) or (isinstance(law, int) and law <= 0):
             return (
                 None,
                 _make_error(
                     error_code="invalid_law_id",
-                    message=f"law_id must be a positive integer (got {law}).",
+                    message=f"law_id must be a positive integer (got {law!r}).",
                     suggestion="Pass a positive law_id from resolve_law or a formal citation like 'UU 27/2022'.",
                 ),
             )
+        if isinstance(law, str):
+            stripped = law.strip()
+            if re.fullmatch(r"-?\d+", stripped) and int(stripped) <= 0:
+                return (
+                    None,
+                    _make_error(
+                        error_code="invalid_law_id",
+                        message=f"law_id must be a positive integer (got {law!r}).",
+                        suggestion="Pass a positive law_id from resolve_law or a formal citation like 'UU 27/2022'.",
+                    ),
+                )
         work, cands, method = self._resolve_single_reference(law)
         if work is not None:
             return (work, None)
@@ -635,16 +796,29 @@ class PasalFrozenMirror:
 
     def resolve_law(
         self,
-        reference: str | None = None,
-        references: list[str] | None = None,
+        reference: int | str | None = None,
+        references: list[int | str] | None = None,
         response_format: str = "concise",
     ) -> dict[str, Any]:
         """Resolve one or more citations, titles, aliases, or MK perkara numbers."""
+        with self._lock:
+            return self._resolve_law_impl(
+                reference=reference,
+                references=references,
+                response_format=response_format,
+            )
+
+    def _resolve_law_impl(
+        self,
+        reference: int | str | None = None,
+        references: list[int | str] | None = None,
+        response_format: str = "concise",
+    ) -> dict[str, Any]:
         concise = (response_format or "concise").strip().lower() != "detailed"
 
         if references is not None:
-            cleaned = [str(r).strip() for r in references if str(r or "").strip()]
-            if reference and str(reference).strip() and str(reference).strip() not in cleaned:
+            cleaned = [str(r).strip() for r in references if r is not None and str(r).strip()]
+            if reference is not None and str(reference).strip() and str(reference).strip() not in cleaned:
                 cleaned.insert(0, str(reference).strip())
             if not cleaned:
                 return _make_error(
@@ -674,7 +848,7 @@ class PasalFrozenMirror:
             }
             return self._enforce_budget(payload, trim_key="results")
 
-        ref_text = str(reference or "").strip()
+        ref_text = "" if reference is None else str(reference).strip()
         if not ref_text:
             return _make_error(
                 error_code="missing_reference",
@@ -743,7 +917,7 @@ class PasalFrozenMirror:
         self,
         query: str,
         law: int | str | None = None,
-        law_id: int | None = None,
+        law_id: int | str | None = None,
         regulation_types: list[str] | None = None,
         year: int | None = None,
         year_from: int | None = None,
@@ -753,16 +927,45 @@ class PasalFrozenMirror:
         response_format: str = "concise",
     ) -> dict[str, Any]:
         """Search Indonesian national laws with filters, synonym expansion, and auto-scoping."""
+        with self._lock:
+            return self._search_legal_impl(
+                query=query,
+                law=law,
+                law_id=law_id,
+                regulation_types=regulation_types,
+                year=year,
+                year_from=year_from,
+                year_to=year_to,
+                status=status,
+                limit=limit,
+                response_format=response_format,
+            )
+
+    def _search_legal_impl(
+        self,
+        query: str,
+        law: int | str | None = None,
+        law_id: int | str | None = None,
+        regulation_types: list[str] | None = None,
+        year: int | None = None,
+        year_from: int | None = None,
+        year_to: int | None = None,
+        status: list[str] | None = None,
+        limit: int = 10,
+        response_format: str = "concise",
+    ) -> dict[str, Any]:
         concise = (response_format or "concise").strip().lower() != "detailed"
 
-        # Validate integer params (0 coerced to None per production ChatGPT sentinel)
-        if law_id is not None and law_id < 0:
-            return _make_error(
-                error_code="invalid_law_id",
-                message=f"law_id must be a positive integer (got {law_id}).",
-                suggestion="Omit law_id or pass a positive integer returned by resolve_law.",
-            )
-        law_id = None if law_id == 0 else law_id
+        # Validate integer params (0 coerced to None per production ChatGPT sentinel; accepts int | str)
+        coerced_law_id, lid_err = _coerce_optional_positive_int(
+            law_id,
+            field_name="law_id",
+            error_code="invalid_law_id",
+            suggestion="Omit law_id or pass a positive integer returned by resolve_law.",
+        )
+        if lid_err is not None:
+            return lid_err
+        law_id = coerced_law_id
 
         for pname, pval in (("year", year), ("year_from", year_from), ("year_to", year_to)):
             if pval is not None and pval < 0:
@@ -846,6 +1049,15 @@ class PasalFrozenMirror:
             limit=safe_limit,
         )
 
+        # If a custom backend returned no hits for a law-scoped search, fall back to
+        # direct within-law node search (supports alphanumeric article tokens like 60B).
+        if effective_law_id is not None and not bundle.hits and self._backend is not self._sqlite_backend:
+            bundle = self._sqlite_backend.search(
+                q_clean,
+                law_id=effective_law_id,
+                limit=safe_limit,
+            )
+
         results: list[dict[str, Any]] = []
         any_consolidated = False
         for hit in bundle.hits:
@@ -862,6 +1074,8 @@ class PasalFrozenMirror:
             }
             if hit.pasal:
                 item["pasal"] = hit.pasal
+            if scoped_work is not None and hit.node_type:
+                item["node_type"] = hit.node_type
             if not hit.status_certain:
                 item["status_certain"] = False
             if hit.has_consolidation:
@@ -909,6 +1123,21 @@ class PasalFrozenMirror:
         response_format: str = "concise",
     ) -> dict[str, Any]:
         """Return compact summary, outline, or relationship/MK context for a law."""
+        with self._lock:
+            return self._get_law_context_impl(
+                law=law,
+                detail=detail,
+                include_dismissed=include_dismissed,
+                response_format=response_format,
+            )
+
+    def _get_law_context_impl(
+        self,
+        law: int | str,
+        detail: str = "summary",
+        include_dismissed: bool = False,
+        response_format: str = "concise",
+    ) -> dict[str, Any]:
         detail_val = (detail or "summary").strip().lower()
         if detail_val not in VALID_DETAILS:
             return _make_error(
@@ -929,9 +1158,14 @@ class PasalFrozenMirror:
         law_ref = self._law_ref_block(work, concise=concise, include_consolidation=True)
 
         structure, outline_lines = self._build_outline(wid, is_mk=is_mk)
-        rel_groups, latest_amendment, integrity_withheld = self._build_relationships(wid)
-        rulings_active, rulings_all, dismissed_count = self._fetch_mk_rulings_for_law(wid)
+        rel_groups, latest_amendment, integrity_withheld = self._build_relationships(
+            wid, subject_work=work
+        )
+        rulings_active, rulings_all, dismissed_count = self._fetch_mk_rulings_for_law(
+            wid, subject_work=work
+        )
         served_rulings = rulings_all if include_dismissed else rulings_active
+        upstream_warnings = self._build_upstream_parent_warnings(work, rel_groups)
 
         if detail_val == "outline":
             payload: dict[str, Any] = {
@@ -953,6 +1187,8 @@ class PasalFrozenMirror:
                 "dismissed_count": dismissed_count,
                 "include_dismissed": bool(include_dismissed),
             }
+            if upstream_warnings:
+                payload["upstream_parent_warnings"] = upstream_warnings
             if integrity_withheld > 0:
                 payload["integrity_withheld_total"] = integrity_withheld
             # Keep total payload strictly within MCP response budget even for laws
@@ -961,6 +1197,8 @@ class PasalFrozenMirror:
                 "implemented_by",
                 "related",
                 "implements",
+                "ratifies",
+                "ratified_by",
                 "revokes",
                 "amends",
                 "revoked_by",
@@ -987,6 +1225,7 @@ class PasalFrozenMirror:
         status_val = law_ref["status"]
         status_certain = law_ref["status_certain"]
         status_explanation = self._status_explanation(status_val, certain=status_certain, is_mk=is_mk)
+        served_summary_rulings = served_rulings[:10]
 
         payload = {
             "detail": "summary",
@@ -1000,9 +1239,45 @@ class PasalFrozenMirror:
             "amendments_total": len(rel_groups.get("amended_by", [])),
             "court_reviews_total": len(rulings_all),
             "latest_amendment": latest_amendment,
-            "constitutional_court_rulings": served_rulings[:10],
+            "constitutional_court_rulings": served_summary_rulings,
             "dismissed_count": dismissed_count,
         }
+        if not is_mk:
+            covered_perkaras = {
+                str(r.get("perkara_number") or "").strip().casefold()
+                for r in served_summary_rulings
+                if r.get("perkara_number")
+            }
+            upheld_reviews = [
+                rv
+                for rv in rulings_all
+                if str(rv.get("amar") or "").strip().lower() == "ditolak"
+                and str(rv.get("decision_kind") or "putusan").strip().lower() == "putusan"
+                and not (
+                    str(rv.get("perkara_number") or "").strip()
+                    and str(rv.get("perkara_number") or "").strip().casefold() in covered_perkaras
+                )
+            ]
+            if upheld_reviews:
+                upheld_reviews.sort(
+                    key=lambda rv: (
+                        str(rv.get("decided_at") or ""),
+                        str(rv.get("perkara_number") or ""),
+                    ),
+                    reverse=True,
+                )
+                payload["constitutional_court_upheld_count"] = len(upheld_reviews)
+                upheld_perkara_sample = list(
+                    dict.fromkeys(
+                        str(rv["perkara_number"]).strip()
+                        for rv in upheld_reviews
+                        if str(rv.get("perkara_number") or "").strip()
+                    )
+                )[:3]
+                if upheld_perkara_sample:
+                    payload["constitutional_court_upheld_perkara"] = upheld_perkara_sample
+        if upstream_warnings:
+            payload["upstream_parent_warnings"] = upstream_warnings
         if "status_note" in law_ref:
             payload["status_note"] = law_ref["status_note"]
         if is_mk:
@@ -1102,7 +1377,10 @@ class PasalFrozenMirror:
         return structure, outline
 
     def _build_relationships(
-        self, work_id: int
+        self,
+        work_id: int,
+        *,
+        subject_work: dict[str, Any] | None = None,
     ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any] | None, int]:
         groups: dict[str, list[dict[str, Any]]] = {
             "amended_by": [],
@@ -1113,9 +1391,15 @@ class PasalFrozenMirror:
             "implements": [],
             "reviewed_by": [],
             "reviews": [],
+            "ratifies": [],
+            "ratified_by": [],
         }
         if "work_relationships" not in self._tables:
             return groups, None, 0
+
+        subj = subject_work if subject_work is not None else (self._fetch_work_by_id(work_id) or {})
+        subj_number = subj.get("number")
+        subj_year = subj.get("year")
 
         rel_map_out = {
             "diubah_oleh": "amended_by",
@@ -1126,6 +1410,8 @@ class PasalFrozenMirror:
             "melaksanakan": "implements",
             "diuji_oleh": "reviewed_by",
             "menguji": "reviews",
+            "menetapkan": "ratifies",
+            "ditetapkan_menjadi_uu": "ratified_by",
         }
         rel_map_in = {
             "mengubah": "amended_by",
@@ -1136,6 +1422,8 @@ class PasalFrozenMirror:
             "dilaksanakan_oleh": "implements",
             "menguji": "reviewed_by",
             "diuji_oleh": "reviews",
+            "ditetapkan_menjadi_uu": "ratifies",
+            "menetapkan": "ratified_by",
         }
 
         rows = self._conn.execute(
@@ -1169,6 +1457,14 @@ class PasalFrozenMirror:
             if other.get("content_integrity") == "body_mismatch" and bucket not in ("reviewed_by", "reviews"):
                 withheld += 1
                 continue
+            # R3 parity: filter out spurious/mislinked incoming amendment edges so
+            # get_law_context(detail='relationships') never contradicts law.status.
+            if bucket == "amended_by" and not _is_genuine_amender(
+                other.get("title") or other.get("title_id"),
+                subj_number,
+                subj_year,
+            ):
+                continue
             seen.add((bucket, other_id))
             entry: dict[str, Any] = {
                 "law_id": other_id,
@@ -1185,17 +1481,177 @@ class PasalFrozenMirror:
             groups[bucket].append(entry)
 
         # Sort amended_by / revoked_by by year descending so latest amendment is first
-        for key in ("amended_by", "revoked_by", "implemented_by", "reviewed_by"):
+        for key in ("amended_by", "revoked_by", "implemented_by", "reviewed_by", "ratified_by"):
             groups[key].sort(key=lambda e: (-(e.get("year") or 0), -int(e["law_id"])))
         latest_amendment = groups["amended_by"][0] if groups["amended_by"] else None
         return groups, latest_amendment, withheld
 
-    def _fetch_mk_rulings_for_law(
-        self, work_id: int
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
-        if "court_decision_meta" not in self._tables:
-            return [], [], 0
+    def _genuine_amending_works(
+        self,
+        work_id: int,
+        *,
+        subject_work: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return genuine amending laws ``[{"id": int, "citation": str, "year": int | None}]``."""
+        if "work_relationships" not in self._tables:
+            return []
+        rel_type_col = "relationship_code" if "relationship_code" in self._rel_cols else "relationship_type"
+        rows = self._conn.execute(
+            f"""
+            SELECT source_work_id, target_work_id, LOWER({rel_type_col}) AS rtype
+            FROM work_relationships
+            WHERE (source_work_id = ? AND LOWER({rel_type_col}) = 'diubah_oleh')
+               OR (target_work_id = ? AND LOWER({rel_type_col}) = 'mengubah')
+            ORDER BY id ASC
+            """,
+            (work_id, work_id),
+        ).fetchall()
+        if not rows:
+            return []
 
+        subj = subject_work if subject_work is not None else (self._fetch_work_by_id(work_id) or {})
+        subj_number = subj.get("number")
+        subj_year = subj.get("year")
+
+        seen_ids: set[int] = set()
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            src = int(r["source_work_id"])
+            tgt = int(r["target_work_id"])
+            rtype = str(r["rtype"] or "").strip().lower()
+            cid = tgt if (rtype == "diubah_oleh" and src == work_id) else src
+            if cid == work_id or cid in seen_ids:
+                continue
+            other = self._fetch_work_by_id(cid)
+            if other is None:
+                continue
+            if other.get("content_integrity") == "body_mismatch":
+                continue
+            if not _is_genuine_amender(
+                other.get("title") or other.get("title_id"),
+                subj_number,
+                subj_year,
+            ):
+                continue
+            seen_ids.add(cid)
+            items.append({
+                "id": cid,
+                "citation": format_work_citation(other),
+                "year": int(other["year"]) if other.get("year") is not None else None,
+            })
+        items.sort(key=lambda item: (-(item.get("year") or 0), -int(item["id"])))
+        return items
+
+    def _build_upstream_parent_warnings(
+        self,
+        work: dict[str, Any],
+        rel_groups: dict[str, list[dict[str, Any]]],
+    ) -> list[dict[str, Any]]:
+        """Warn when an implementing regulation's parent (melaksanakan) is revoked or partially repealed."""
+        if not _is_implementing_regulation_type(self._work_reg_type(work)):
+            return []
+        parent_entries = rel_groups.get("implements") or []
+        if not parent_entries:
+            return []
+
+        rel_type_col = "relationship_code" if "relationship_code" in self._rel_cols else "relationship_type"
+        warnings: list[dict[str, Any]] = []
+        seen_parents: set[int] = set()
+        for p_entry in parent_entries:
+            pid = int(p_entry["law_id"])
+            if pid in seen_parents:
+                continue
+            seen_parents.add(pid)
+            parent = self._fetch_work_by_id(pid)
+            if parent is None:
+                continue
+            parent_status = self._work_status(parent)
+            parent_cit = format_work_citation(parent)
+            status_note = str(parent.get("status_note") or parent.get("status_reason") or "")
+
+            repealed_by: list[dict[str, Any]] = []
+            seen_repealer_ids: set[int] = set()
+            has_partial_repeal_edge = False
+            has_any_repeal_edge = False
+            if "work_relationships" in self._tables:
+                scope_sel = "scope" if "scope" in self._rel_cols else "NULL AS scope"
+                rev_rows = self._conn.execute(
+                    f"""
+                    SELECT source_work_id, target_work_id, LOWER({rel_type_col}) AS rtype, {scope_sel}
+                    FROM work_relationships
+                    WHERE (source_work_id = ? AND LOWER({rel_type_col}) = 'dicabut_oleh')
+                       OR (target_work_id = ? AND LOWER({rel_type_col}) = 'mencabut')
+                    ORDER BY id ASC
+                    """,
+                    (pid, pid),
+                ).fetchall()
+                for rr in rev_rows:
+                    has_any_repeal_edge = True
+                    scope_val = str(rr["scope"] or "").strip().lower()
+                    if scope_val == "partial":
+                        has_partial_repeal_edge = True
+                    repealer_id = (
+                        int(rr["target_work_id"])
+                        if str(rr["rtype"]) == "dicabut_oleh" and int(rr["source_work_id"]) == pid
+                        else int(rr["source_work_id"])
+                    )
+                    if repealer_id in seen_repealer_ids:
+                        continue
+                    repealer = self._fetch_work_by_id(repealer_id)
+                    if repealer is not None:
+                        seen_repealer_ids.add(repealer_id)
+                        repealed_by.append({
+                            "law_id": repealer_id,
+                            "citation": format_work_citation(repealer),
+                        })
+
+            is_repealed = parent_status in ("dicabut", "tidak_berlaku")
+            is_partial_repeal = (
+                parent_status == "sebagian_dicabut"
+                or bool(_PARTIAL_REPEAL_NOTE_RE.search(status_note))
+                or has_partial_repeal_edge
+                or (has_any_repeal_edge and parent_status in ("berlaku", "diubah"))
+            )
+            if not (is_repealed or is_partial_repeal):
+                continue
+
+            repealed_by_top = repealed_by[:3]
+            rep_str = ", ".join(r["citation"] for r in repealed_by_top)
+            if is_repealed:
+                rep_clause = f" (dicabut oleh {rep_str})" if rep_str else ""
+                note = (
+                    f"Peraturan induk {parent_cit} berstatus {parent_status}{rep_clause}. "
+                    "Peraturan pelaksana tetap berlaku sepanjang tidak bertentangan dengan "
+                    "peraturan penggantinya dan belum dicabut/diganti "
+                    "(implementing regulations remain valid only insofar as they do not conflict "
+                    "with the superseding statute)."
+                )
+            else:
+                rep_clause = f" oleh {rep_str}" if rep_str else ""
+                note = (
+                    f"Peraturan induk {parent_cit} mengalami pencabutan sebagian{rep_clause} "
+                    f"(status: {parent_status or 'berlaku'}). "
+                    "Ketentuan peraturan pelaksana terkait bagian yang dicabut tetap berlaku "
+                    "hanya sepanjang tidak bertentangan dengan peraturan penggantinya "
+                    "(remains valid only insofar as it does not conflict with the superseding statute)."
+                )
+
+            warn_entry: dict[str, Any] = {
+                "parent_law_id": pid,
+                "parent_law": parent_cit,
+                "parent_status": parent_status or "dicabut",
+                "note": note,
+            }
+            if is_partial_repeal and not is_repealed:
+                warn_entry["parent_status_reason"] = "partial_repeal"
+            if repealed_by_top:
+                warn_entry["repealed_by"] = repealed_by_top
+            warnings.append(warn_entry)
+            if len(warnings) >= _UPSTREAM_PARENT_WARNINGS_MAX:
+                break
+        return warnings
+
+    def _collect_mk_decision_ids_for_work(self, work_id: int) -> set[int]:
         decision_ids: set[int] = set()
         rel_type_col = "relationship_code" if "relationship_code" in self._rel_cols else "relationship_type"
         if "work_relationships" in self._tables:
@@ -1213,12 +1669,51 @@ class PasalFrozenMirror:
 
         cdap_law_col = "law_work_id" if "law_work_id" in self._cdap_cols else "target_work_id"
         if "court_decision_affected_pasal" in self._tables:
-            r2 = self._conn.execute(
-                f"SELECT DISTINCT decision_work_id AS did FROM court_decision_affected_pasal WHERE {cdap_law_col} = ?",
-                (work_id,),
-            ).fetchall()
+            if "base_law_work_id" in self._cdap_cols:
+                r2 = self._conn.execute(
+                    f"SELECT DISTINCT decision_work_id AS did FROM court_decision_affected_pasal WHERE {cdap_law_col} = ? OR base_law_work_id = ?",
+                    (work_id, work_id),
+                ).fetchall()
+            else:
+                r2 = self._conn.execute(
+                    f"SELECT DISTINCT decision_work_id AS did FROM court_decision_affected_pasal WHERE {cdap_law_col} = ?",
+                    (work_id,),
+                ).fetchall()
             decision_ids.update(int(r["did"]) for r in r2)
+        return decision_ids
 
+    def _collect_mk_decision_ids_with_amenders(
+        self,
+        work_id: int,
+        *,
+        subject_work: dict[str, Any] | None = None,
+    ) -> tuple[set[int], dict[int, tuple[int, str]]]:
+        """Collect direct MK decision IDs plus indirect ones linked to genuine amending laws."""
+        direct_ids = self._collect_mk_decision_ids_for_work(work_id)
+        via_amending: dict[int, tuple[int, str]] = {}
+        amenders = self._genuine_amending_works(work_id, subject_work=subject_work)
+        for amender in amenders:
+            aid = int(amender["id"])
+            acit = str(amender.get("citation") or "")
+            for did in self._collect_mk_decision_ids_for_work(aid):
+                if did in direct_ids or did in via_amending:
+                    continue
+                via_amending[did] = (aid, acit)
+        return direct_ids, via_amending
+
+    def _fetch_mk_rulings_for_law(
+        self,
+        work_id: int,
+        *,
+        subject_work: dict[str, Any] | None = None,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
+        if "court_decision_meta" not in self._tables:
+            return [], [], 0
+
+        direct_ids, via_amending = self._collect_mk_decision_ids_with_amenders(
+            work_id, subject_work=subject_work
+        )
+        decision_ids = direct_ids | set(via_amending.keys())
         if not decision_ids:
             return [], [], 0
 
@@ -1230,7 +1725,7 @@ class PasalFrozenMirror:
               AND LOWER(lane) IN ('puu', 'skln', 'phpu', 'phpkada')
             ORDER BY COALESCE(decided_at, '') DESC, year DESC, work_id DESC
             """,
-            list(decision_ids),
+            sorted(decision_ids),
         ).fetchall()
 
         active: list[dict[str, Any]] = []
@@ -1243,7 +1738,9 @@ class PasalFrozenMirror:
             amar = str(cd.get("amar") or "").strip().lower() or None
             dec_kind = str(cd.get("decision_kind") or "putusan").strip().lower()
             is_dismissed = (amar in DISMISSED_AMARS) or (dec_kind != "putusan")
-            affected = self._affected_pasals_for_decision(did, target_work_id=work_id)
+            via_info = via_amending.get(did)
+            target_wid = via_info[0] if via_info is not None else work_id
+            affected = self._affected_pasals_for_decision(did, target_work_id=target_wid)
             item: dict[str, Any] = {
                 "law_id": did,
                 "perkara_number": str(cd.get("perkara_number") or ""),
@@ -1255,6 +1752,10 @@ class PasalFrozenMirror:
                 "affected_pasals": affected,
                 "read_hint": f"read_law(law={did}, selector='amar')",
             }
+            if via_info is not None:
+                item["via_amending_law_id"] = via_info[0]
+                if via_info[1]:
+                    item["via_amending_law"] = via_info[1]
             if cd.get("amar_text"):
                 item["verdict_text"] = make_bounded_snippet(str(cd["amar_text"]), max_len=240)
             all_rulings.append(item)
@@ -1278,15 +1779,26 @@ class PasalFrozenMirror:
             else ("verdict_note" if "verdict_note" in self._cdap_cols else "NULL")
         )
         if target_work_id is not None:
-            rows = self._conn.execute(
-                f"""
-                SELECT {pasal_col} AS pasal, effect_type, {note_col} AS verdict_note, {law_col} AS target_work_id
-                FROM court_decision_affected_pasal
-                WHERE decision_work_id = ? AND {law_col} = ?
-                ORDER BY id ASC
-                """,
-                (decision_work_id, target_work_id),
-            ).fetchall()
+            if "base_law_work_id" in self._cdap_cols:
+                rows = self._conn.execute(
+                    f"""
+                    SELECT {pasal_col} AS pasal, effect_type, {note_col} AS verdict_note, {law_col} AS target_work_id
+                    FROM court_decision_affected_pasal
+                    WHERE decision_work_id = ? AND ({law_col} = ? OR base_law_work_id = ?)
+                    ORDER BY id ASC
+                    """,
+                    (decision_work_id, target_work_id, target_work_id),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    f"""
+                    SELECT {pasal_col} AS pasal, effect_type, {note_col} AS verdict_note, {law_col} AS target_work_id
+                    FROM court_decision_affected_pasal
+                    WHERE decision_work_id = ? AND {law_col} = ?
+                    ORDER BY id ASC
+                    """,
+                    (decision_work_id, target_work_id),
+                ).fetchall()
         else:
             rows = self._conn.execute(
                 f"""
@@ -1299,10 +1811,17 @@ class PasalFrozenMirror:
             ).fetchall()
         out: list[dict[str, Any]] = []
         for r in rows:
+            eff_type = str(r["effect_type"] or "")
             entry: dict[str, Any] = {
                 "pasal": str(r["pasal"]),
-                "effect_type": str(r["effect_type"] or ""),
+                "effect_type": eff_type,
             }
+            if eff_type.strip().lower() == "partially_struck":
+                entry["effect_note"] = (
+                    "Sebagian kata/frasa dihapus atau diubah oleh MK; ketentuan ini tetap berlaku "
+                    "sebagaimana diubah (partial word/phrase excision — provision remains active as "
+                    "rewritten, not full-article invalidation)."
+                )
             if r["verdict_note"]:
                 entry["note"] = str(r["verdict_note"])
             out.append(entry)
@@ -1346,6 +1865,31 @@ class PasalFrozenMirror:
         response_format: str = "concise",
     ) -> dict[str, Any]:
         """Read structural units from a statute or MK decision (asli or terkini)."""
+        with self._lock:
+            return self._read_law_impl(
+                law=law,
+                selector=selector,
+                versi=versi,
+                include_penjelasan=include_penjelasan,
+                include_cross_refs=include_cross_refs,
+                include_law_metadata=include_law_metadata,
+                max_chars=max_chars,
+                cursor=cursor,
+                response_format=response_format,
+            )
+
+    def _read_law_impl(
+        self,
+        law: int | str,
+        selector: str,
+        versi: str = "asli",
+        include_penjelasan: bool = False,
+        include_cross_refs: bool = False,
+        include_law_metadata: bool = True,
+        max_chars: int = READ_DEFAULT_MAX_CHARS,
+        cursor: str | None = None,
+        response_format: str = "concise",
+    ) -> dict[str, Any]:
         versi_val = (versi or "asli").strip().lower()
         if versi_val not in VALID_VERSI:
             return _make_error(
@@ -1499,6 +2043,11 @@ class PasalFrozenMirror:
         }
         if versi_val == "terkini":
             base_payload.update(consolidation_meta)
+        matched_vias = [
+            str(s["matched_via"]) for s in clean_sections if s.get("matched_via")
+        ]
+        if matched_vias:
+            base_payload["matched_via"] = matched_vias[0]
         if narrower_selectors:
             base_payload["narrower_selectors"] = narrower_selectors[:12]
         if include_cross_refs:
@@ -1743,6 +2292,118 @@ class PasalFrozenMirror:
                 out.append(self._node_to_section(nodes, n))
         return out
 
+    def _find_embedded_amending_clause_sections(
+        self,
+        nodes: list[dict[str, Any]],
+        target_pasal: str,
+        *,
+        ayat: str | None = None,
+        scope_nodes: list[dict[str, Any]] | None = None,
+        outer_prefix: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Fallback for inserted/amended articles defined inside amending clauses (angka/pasal).
+
+        Matches enclosing amending-clause nodes whose own ``content_text`` defines
+        ``Pasal <target_pasal>`` (avoiding mere cross-references like
+        ``sebagaimana dimaksud dalam Pasal 60B``). Prefers the tightest descendant
+        node (e.g. ``angka 13`` under ``Pasal I``) over its outer parent container.
+        """
+        t = target_pasal.strip().upper()
+        if not t:
+            return []
+        m_alnum = re.fullmatch(r"(\d+)([A-Z]+)", t)
+        tok_pat = (
+            rf"{re.escape(m_alnum.group(1))}\s*{re.escape(m_alnum.group(2))}"
+            if m_alnum
+            else re.escape(t)
+        )
+        heading_re = re.compile(
+            rf"(?:^|\n)\s*[\"'“”‘’]?\s*Pasal\s+{tok_pat}(?![A-Za-z0-9])(?:\s*$|\s*\n|\s*\(1\)|\s+[A-Z])",
+            re.IGNORECASE,
+        )
+        amending_re = re.compile(
+            rf"(?:disisipkan|ditambahkan|diubah|dihapus)[^\n]{{0,160}}\bPasal\s+{tok_pat}(?![A-Za-z0-9])"
+            rf"|\bPasal\s+{tok_pat}(?![A-Za-z0-9])\s+(?:diubah|dihapus|disisipkan|ditambahkan|sehingga\s+berbunyi|berbunyi\s+sebagai\s+berikut)",
+            re.IGNORECASE,
+        )
+        bare_pasal_re = re.compile(rf"\bPasal\s+{tok_pat}(?![A-Za-z0-9])", re.IGNORECASE)
+
+        pool = scope_nodes if scope_nodes is not None else nodes
+        nodes_by_id = {n.get("id"): n for n in nodes if n.get("id") is not None}
+
+        # Collect (priority, node) where lower priority = stronger definition signal
+        # Priority 0: standalone heading "\nPasal 60B"
+        # Priority 1: amending verb intro ("disisipkan ... Pasal 60B" / "Pasal 60B diubah ...")
+        # Priority 2: non-cross-ref "Pasal 60B" inside an angka / Roman-Pasal amending clause
+        scored_matches: list[tuple[int, dict[str, Any]]] = []
+        for n in pool:
+            nt = str(n.get("node_type") or "").strip().lower()
+            if nt not in ("angka", "pasal", "huruf", "ayat", "butir"):
+                continue
+            own_text = str(n.get("content_text") or "")
+            if not own_text:
+                continue
+            if heading_re.search(own_text):
+                scored_matches.append((0, n))
+            elif amending_re.search(own_text):
+                scored_matches.append((1, n))
+            elif nt == "angka" or (nt == "pasal" and _roman_to_int(str(n.get("node_number") or "")) is not None):
+                for bm in bare_pasal_re.finditer(own_text):
+                    prefix = own_text[max(0, bm.start() - 60) : bm.start()]
+                    if not _CROSS_REF_PREFIX_RE.search(prefix):
+                        scored_matches.append((2, n))
+                        break
+
+        if not scored_matches:
+            return []
+
+        best_prio = min(p for p, _ in scored_matches)
+        # Keep strong definition matches (prio 0 and 1 together, or prio 2 only if nothing stronger)
+        max_allowed_prio = 1 if best_prio <= 1 else 2
+        matched_nodes = [n for p, n in scored_matches if p <= max_allowed_prio]
+
+        # Drop any ancestor node when one of its descendants already matched so we
+        # return the tightest enclosing amending clause (e.g. angka 13 instead of all Pasal I).
+        matched_ids = {n.get("id") for n in matched_nodes if n.get("id") is not None}
+        tightest_nodes: list[dict[str, Any]] = []
+        for n in matched_nodes:
+            nid = n.get("id")
+            desc_ids = {d.get("id") for d in self._descendants(nodes, nid)} if nid is not None else set()
+            if desc_ids & matched_ids:
+                continue
+            tightest_nodes.append(n)
+
+        out: list[dict[str, Any]] = []
+        for n in tightest_nodes:
+            nt = str(n.get("node_type") or "").strip().lower()
+            nn = str(n.get("node_number") or "").strip()
+            sec = self._node_to_section(nodes, n)
+
+            # Build an informative label showing enclosing amending clause + target Pasal
+            parent = nodes_by_id.get(n.get("parent_id"))
+            parent_nt = str(parent.get("node_type") or "").strip().lower() if parent else ""
+            parent_nn = str(parent.get("node_number") or "").strip() if parent else ""
+            if outer_prefix:
+                if nt == "angka" and nn:
+                    lbl = f"{outer_prefix} angka {nn} > Pasal {t}"
+                else:
+                    lbl = f"{outer_prefix} > Pasal {t}"
+            elif nt == "angka" and nn and parent_nt == "pasal" and parent_nn:
+                lbl = f"Pasal {parent_nn} angka {nn} (Pasal {t})"
+            elif nt == "angka" and nn:
+                lbl = f"Angka {nn} (Pasal {t})"
+            elif nt == "pasal" and nn:
+                lbl = f"Pasal {nn} (Pasal {t})"
+            else:
+                lbl = f"{sec['label']} (Pasal {t})"
+            if ayat:
+                lbl = f"{lbl} ayat ({ayat})"
+
+            sec["label"] = lbl
+            sec["matched_via"] = "embedded_amending_clause"
+            out.append(sec)
+        return out
+
     def _select_sections(
         self, work_id: int, nodes: list[dict[str, Any]], spec: dict[str, Any]
     ) -> tuple[list[dict[str, Any]], list[str], list[str]]:
@@ -1790,6 +2451,10 @@ class PasalFrozenMirror:
                                 sections.append(sec)
                     else:
                         sections.append(self._node_to_section(nodes, n))
+            if not sections:
+                sections.extend(
+                    self._find_embedded_amending_clause_sections(nodes, target, ayat=ayat)
+                )
             return sections, narrower, req_pasals
 
         if kind == "pasal_range":
@@ -1831,11 +2496,21 @@ class PasalFrozenMirror:
                             sec = self._node_to_section(nodes, d)
                             sec["label"] = f"{outer_type.title()} {outer_num} > Pasal {inner_pasal}"
                             sections.append(sec)
-                    # Fallback: regex extract nested "Pasal N" inside omnibus content_text
+                    # Fallback 1: enclosing amending-clause nodes (angka/pasal) defining inner_pasal
+                    if not sections:
+                        embedded = self._find_embedded_amending_clause_sections(
+                            nodes,
+                            inner_pasal,
+                            ayat=ayat,
+                            scope_nodes=[*desc, n],
+                            outer_prefix=f"{outer_type.title()} {outer_num}",
+                        )
+                        sections.extend(embedded)
+                    # Fallback 2: regex extract nested "Pasal N" inside omnibus content_text
                     if not sections:
                         outer_text = self._render_node_subtree_text(nodes, n)
                         pat = re.compile(
-                            rf"(?:^|\n)\s*Pasal\s+{re.escape(inner_pasal)}\b.*?(?=(?:\n\s*Pasal\s+\d|\Z))",
+                            rf"(?:^|\n)\s*Pasal\s+{re.escape(inner_pasal)}(?![A-Za-z0-9]).*?(?=(?:\n\s*Pasal\s+\d|\Z))",
                             re.IGNORECASE | re.DOTALL,
                         )
                         m = pat.search(outer_text)
@@ -1846,6 +2521,7 @@ class PasalFrozenMirror:
                                 "number": inner_pasal,
                                 "label": f"{outer_type.title()} {outer_num} > Pasal {inner_pasal}",
                                 "text": m.group(0).strip(),
+                                "matched_via": "embedded_amending_clause",
                             })
             return sections, narrower, req_pasals
 
@@ -1925,7 +2601,12 @@ class PasalFrozenMirror:
                 if nt == part_name:
                     sections.append(self._node_to_section(nodes, n))
             # For MK `amar`, fallback to court_decision_meta.amar_text if no explicit amar node exists
-            if not sections and part_name == "amar" and "court_decision_meta" in self._tables:
+            if (
+                not sections
+                and part_name == "amar"
+                and "court_decision_meta" in self._tables
+                and "amar_text" in self._cdm_cols
+            ):
                 cdm = self._conn.execute(
                     "SELECT amar, amar_text FROM court_decision_meta WHERE work_id = ?", (work_id,)
                 ).fetchone()
@@ -2081,6 +2762,31 @@ class PasalFrozenMirror:
         response_format: str = "concise",
     ) -> dict[str, Any]:
         """Search Indonesian Constitutional Court (MK) decisions."""
+        with self._lock:
+            return self._search_court_decisions_impl(
+                query=query,
+                reviewed_law=reviewed_law,
+                lane=lane,
+                amar=amar,
+                jenis_pengujian=jenis_pengujian,
+                has_dissent=has_dissent,
+                year=year,
+                limit=limit,
+                response_format=response_format,
+            )
+
+    def _search_court_decisions_impl(
+        self,
+        query: str | None = None,
+        reviewed_law: int | str | None = None,
+        lane: str | None = None,
+        amar: str | None = None,
+        jenis_pengujian: str | None = None,
+        has_dissent: bool | None = None,
+        year: int | None = None,
+        limit: int = 20,
+        response_format: str = "concise",
+    ) -> dict[str, Any]:
         concise = (response_format or "concise").strip().lower() != "detailed"
 
         if year is not None and year < 0:
@@ -2130,9 +2836,10 @@ class PasalFrozenMirror:
 
         safe_limit = max(1, min(int(limit or 20), 50))
 
-        # Resolve reviewed_law header & reviewing decision IDs
+        # Resolve reviewed_law header & reviewing decision IDs (including genuine amending laws)
         reviewed_header: dict[str, Any] | None = None
         reviewing_ids: set[int] | None = None
+        via_amending_by_decision: dict[int, tuple[int, str]] = {}
         reviewed_work_id: int | None = None
         if reviewed_law is not None and str(reviewed_law).strip() not in ("", "0"):
             rw, err = self._resolve_law_arg(reviewed_law)
@@ -2145,27 +2852,10 @@ class PasalFrozenMirror:
                 "citation": format_work_citation(rw),
                 "title": str(rw.get("title") or ""),
             }
-            reviewing_ids = set()
-            rel_type_col = "relationship_code" if "relationship_code" in self._rel_cols else "relationship_type"
-            if "work_relationships" in self._tables:
-                r1 = self._conn.execute(
-                    f"""
-                    SELECT source_work_id AS did FROM work_relationships
-                    WHERE target_work_id = ? AND LOWER({rel_type_col}) = 'menguji'
-                    UNION
-                    SELECT target_work_id AS did FROM work_relationships
-                    WHERE source_work_id = ? AND LOWER({rel_type_col}) = 'diuji_oleh'
-                    """,
-                    (reviewed_work_id, reviewed_work_id),
-                ).fetchall()
-                reviewing_ids.update(int(r["did"]) for r in r1)
-            cdap_law_col = "law_work_id" if "law_work_id" in self._cdap_cols else "target_work_id"
-            if "court_decision_affected_pasal" in self._tables:
-                r2 = self._conn.execute(
-                    f"SELECT DISTINCT decision_work_id AS did FROM court_decision_affected_pasal WHERE {cdap_law_col} = ?",
-                    (reviewed_work_id,),
-                ).fetchall()
-                reviewing_ids.update(int(r["did"]) for r in r2)
+            direct_ids, via_amending_by_decision = self._collect_mk_decision_ids_with_amenders(
+                reviewed_work_id, subject_work=rw
+            )
+            reviewing_ids = direct_ids | set(via_amending_by_decision.keys())
 
         if "court_decision_meta" not in self._tables:
             payload: dict[str, Any] = {"results": [], "total": 0}
@@ -2217,7 +2907,15 @@ class PasalFrozenMirror:
                         "perkara_number": cd.get("perkara_number"),
                         "conflicts": conflicts,
                     })
-                formatted.append(self._format_mk_result(cd, target_work_id=reviewed_work_id, concise=concise))
+                did = int(cd["work_id"])
+                via_info = via_amending_by_decision.get(did)
+                target_wid = via_info[0] if via_info is not None else reviewed_work_id
+                item = self._format_mk_result(cd, target_work_id=target_wid, concise=concise)
+                if via_info is not None:
+                    item["via_amending_law_id"] = via_info[0]
+                    if via_info[1]:
+                        item["via_amending_law"] = via_info[1]
+                formatted.append(item)
 
             payload = {"results": formatted, "total": len(formatted)}
             if reviewed_header:
@@ -2287,10 +2985,17 @@ class PasalFrozenMirror:
             scored_rows.sort(key=lambda pair: (-pair[0], -(pair[1].get("year") or 0)))
             rows = [cd for _, cd in scored_rows]
 
-        formatted = [
-            self._format_mk_result(cd, target_work_id=reviewed_work_id, concise=concise)
-            for cd in rows[:safe_limit]
-        ]
+        formatted = []
+        for cd in rows[:safe_limit]:
+            did = int(cd["work_id"])
+            via_info = via_amending_by_decision.get(did)
+            target_wid = via_info[0] if via_info is not None else reviewed_work_id
+            item = self._format_mk_result(cd, target_work_id=target_wid, concise=concise)
+            if via_info is not None:
+                item["via_amending_law_id"] = via_info[0]
+                if via_info[1]:
+                    item["via_amending_law"] = via_info[1]
+            formatted.append(item)
         payload = {"results": formatted, "total": len(rows)}
         if reviewed_header:
             payload["reviewed_law"] = reviewed_header
@@ -2507,11 +3212,11 @@ def create_mcp_server(
     @mcp.tool(output_schema=None, annotations=read_only_annotations)
     def resolve_law(
         reference: Annotated[
-            str | None,
-            Field(description="Single citation, title, alias, or MK perkara, e.g. 'UU 27/2022'."),
+            int | str | None,
+            Field(description="Single citation, title, alias, law_id, or MK perkara, e.g. 'UU 27/2022'."),
         ] = None,
         references: Annotated[
-            list[str] | None,
+            list[int | str] | None,
             Field(description="Batch references to resolve in one call (max 10)."),
         ] = None,
         response_format: Annotated[
@@ -2539,7 +3244,7 @@ def create_mcp_server(
             Field(description="Optional law_id or citation for within-law search."),
         ] = None,
         law_id: Annotated[
-            int | None,
+            int | str | None,
             Field(description="Optional numeric law_id for within-law search."),
         ] = None,
         regulation_types: Annotated[
