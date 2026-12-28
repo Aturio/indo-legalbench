@@ -427,9 +427,18 @@ class IdentityCatalog:
             if any(fp == target_lower or fp.startswith(target_lower + "/") for fp in full_paths):
                 return True
 
-            # Nested omnibus Pasal (e.g. pasal:81/pasal:56)
+            # Nested omnibus / amending-wrapper Pasal (e.g. pasal:81/pasal:56 or pasal:I/angka:5/pasal:27A)
             if any(s.startswith("pasal:") for s in segs[1:]):
                 if not has_full_col:
+                    return True
+                nested_idx = next(i for i, s in enumerate(segs[1:], start=1) if s.startswith("pasal:"))
+                outer_path = "/".join(segs[:nested_idx]).lower()
+                inner_path = "/".join(segs[nested_idx:])
+                outer_ok = (
+                    nested_idx == 1
+                    or any(fp == outer_path or fp.startswith(outer_path + "/") for fp in full_paths)
+                )
+                if outer_ok and self.provision_exists(work, section_scope, inner_path):
                     return True
                 continue
 
@@ -693,9 +702,14 @@ def _matches_provision_target(
     if c_path == t_path:
         return True
 
-    # Strict child match
+    # Strict child match (or catalog-verified amending-wrapper path when accept_any_valid_child=True)
     is_child = (not t_path and bool(c_path)) or (bool(t_path) and c_path.startswith(t_path + "/"))
-    if not is_child:
+    is_amending_wrapper_child = (
+        accept_any_valid_child
+        and t_path.startswith("pasal:")
+        and (c_path.endswith("/" + t_path) or f"/{t_path}/" in c_path)
+    )
+    if not is_child and not is_amending_wrapper_child:
         return False
 
     if accept_any_valid_child:

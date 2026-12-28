@@ -205,7 +205,7 @@ def extract_json_object(text: str) -> dict[str, Any] | None:
 
 def _is_transient_error(exc: Exception) -> bool:
     """Return True if an exception represents a retryable HTTP 429/5xx or network glitch."""
-    if isinstance(exc, (httpx.TimeoutException, httpx.ConnectError, httpx.RemoteProtocolError)):
+    if isinstance(exc, (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)):
         return True
     if isinstance(exc, httpx.HTTPStatusError):
         return exc.response.status_code in TRANSIENT_HTTP_STATUSES
@@ -320,6 +320,10 @@ class MCPStreamableHTTPClient:
         config: MCPServerConfig,
         *,
         http_client: httpx.AsyncClient | None = None,
+        max_retries: int = 3,
+        base_backoff_sec: float = 0.25,
+        max_backoff_sec: float = 2.0,
+        sleep_fn: SleepFn | None = None,
     ) -> None:
         self.config = config
         self._external_client = http_client is not None
@@ -327,6 +331,10 @@ class MCPStreamableHTTPClient:
         self._session_id: str | None = None
         self._request_id: int = 0
         self._initialized: bool = False
+        self._max_retries: int = max(0, int(max_retries))
+        self._base_backoff_sec: float = max(0.0, float(base_backoff_sec))
+        self._max_backoff_sec: float = max(self._base_backoff_sec, float(max_backoff_sec))
+        self._sleep_fn: SleepFn = sleep_fn or asyncio.sleep
 
     async def __aenter__(self) -> MCPStreamableHTTPClient:
         await self.initialize()
@@ -401,10 +409,31 @@ class MCPStreamableHTTPClient:
             raise RuntimeError(f"MCP RPC error ({method}): {data['error']}")
         return data.get("result", {})
 
+    async def _rpc_with_retries(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        is_notification: bool = False,
+    ) -> dict[str, Any]:
+        """Run an MCP JSON-RPC call with short exponential backoff on transient network errors."""
+        last_exc: Exception | None = None
+        for attempt in range(self._max_retries + 1):
+            try:
+                return await self._rpc(method, params, is_notification=is_notification)
+            except Exception as exc:
+                last_exc = exc
+                if not _is_transient_error(exc) or attempt >= self._max_retries:
+                    raise
+                backoff = min(self._max_backoff_sec, self._base_backoff_sec * (2**attempt))
+                await self._sleep_fn(backoff)
+        assert last_exc is not None
+        raise last_exc
+
     async def initialize(self) -> dict[str, Any]:
         if self._initialized:
             return {}
-        result = await self._rpc(
+        result = await self._rpc_with_retries(
             "initialize",
             {
                 "protocolVersion": "2025-03-26",
@@ -421,14 +450,14 @@ class MCPStreamableHTTPClient:
     async def list_tools(self) -> list[dict[str, Any]]:
         if not self._initialized:
             await self.initialize()
-        result = await self._rpc("tools/list", {})
+        result = await self._rpc_with_retries("tools/list", {})
         tools = result.get("tools", [])
         return list(tools) if isinstance(tools, list) else []
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> tuple[str, bool]:
         if not self._initialized:
             await self.initialize()
-        result = await self._rpc("tools/call", {"name": name, "arguments": arguments})
+        result = await self._rpc_with_retries("tools/call", {"name": name, "arguments": arguments})
         is_error = bool(result.get("isError", False))
         content_blocks = result.get("content", [])
         if isinstance(content_blocks, list):

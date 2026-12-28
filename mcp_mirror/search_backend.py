@@ -315,10 +315,30 @@ _NON_SUBSTANTIVE_TOKENS: frozenset[str] = frozenset({
     "angka", "peraturan", "undang", "pemerintah", "menteri", "presiden", "daerah",
     "republik", "indonesia", "atas", "mengenai", "sebagai", "terhadap", "adalah",
     "tidak", "dapat", "harus", "wajib", "bagi", "serta", "antara", "lain", "bahwa",
-    "tanpa", "secara", "ketentuan", "pelaksanaan", "penyelenggaraan", "pengelolaan",
-    "pengaturan", "perizinan", "januari", "februari", "pebruari", "maret", "april",
+    "tanpa", "secara",
+    "januari", "februari", "pebruari", "maret", "april",
     "mei", "juni", "juli", "agustus", "september", "oktober", "november", "nopember",
     "desember",
+})
+
+# Generic Indonesian legislative framing boilerplate nouns excluded from
+# substantive token-coverage denominators when >= 2 domain-specific tokens remain.
+_BOILERPLATE_FRAMING_TOKENS: frozenset[str] = frozenset({
+    "penyelenggaraan",
+    "pengelolaan",
+    "perizinan",
+    "pengaturan",
+    "registrasi",
+    "pelaksanaan",
+    "pembentukan",
+    "perubahan",
+    "ketentuan",
+    "nasional",
+    "regional",
+    "tata",
+    "cara",
+    "pedoman",
+    "standar",
 })
 
 _SUBJECT_STOPWORDS: frozenset[str] = frozenset({
@@ -988,6 +1008,7 @@ class SearchResultBundle:
     zero_result_reason: str | None = None
     low_confidence: bool = False
     weak_candidates: list[SearchHit] = field(default_factory=list)
+    phrase_matched: bool | None = None
 
 
 @runtime_checkable
@@ -2192,6 +2213,8 @@ class SqliteFts5SearchBackend:
                 return SearchResultBundle(
                     hits=[], total=0, match_mode="within_law", zero_result_reason="law_not_found"
                 )
+            wl_phrases, _, wl_unquoted_rem = extract_quoted_phrases(raw_query)
+            wl_entire_quoted = bool(wl_phrases and not wl_unquoted_rem)
             pasal_m = _PASAL_PREFIX_RE.search(norm_query)
             pasal_hint = pasal_m.group(1).upper() if pasal_m else None
             hits, total_hits = self._within_law_search(
@@ -2203,11 +2226,41 @@ class SqliteFts5SearchBackend:
                 match_source="within_law",
                 raw_query=raw_query,
             )
+            if wl_entire_quoted:
+                any_literal_phrase = any(
+                    any(ph.casefold() in (h.snippet or "").casefold() for ph in wl_phrases)
+                    for h in hits
+                )
+                # Double-check against full node text for returned hits (snippet may be truncated)
+                if not any_literal_phrase and hits:
+                    hit_nids = [h.node_id for h in hits if h.node_id is not None]
+                    if hit_nids:
+                        ph_sql = ",".join("?" for _ in hit_nids)
+                        t_rows = self._conn.execute(
+                            f"SELECT {self._node_label_col} AS lbl, content_text FROM document_nodes WHERE id IN ({ph_sql})",
+                            hit_nids,
+                        ).fetchall()
+                        for tr in t_rows:
+                            full_t = f"{tr['lbl'] or ''} {tr['content_text'] or ''}".casefold()
+                            if any(ph.casefold() in full_t for ph in wl_phrases):
+                                any_literal_phrase = True
+                                break
+                if not any_literal_phrase:
+                    return SearchResultBundle(
+                        hits=[],
+                        total=0,
+                        match_mode="within_law_phrase_miss",
+                        zero_result_reason="no_strong_match",
+                        low_confidence=True,
+                        weak_candidates=hits[:3],
+                        phrase_matched=False,
+                    )
             return SearchResultBundle(
                 hits=hits,
                 total=total_hits,
                 match_mode="within_law",
                 zero_result_reason=None if hits or total_hits > 0 else "no_matching_provisions",
+                phrase_matched=True if wl_entire_quoted else None,
             )
 
         # 2. Citation fast-path & hybrid "<citation> + <topic>" auto-scoping
@@ -2475,7 +2528,9 @@ class SqliteFts5SearchBackend:
             except sqlite3.OperationalError:
                 return False
 
-        # 4.0 Quoted phrase match pass (strict phrase first, fail-open if 0 hits)
+        # 4.0 Quoted phrase match pass (strict phrase first; never silently promote
+        #     unflagged bag-of-words hits when the caller wrapped the entire query in quotes!)
+        entire_query_quoted = bool(quoted_phrases and not unquoted_rem)
         phrase_short_circuit = False
         if quoted_phrases:
             rem_toks = _content_tokens(unquoted_rem) if unquoted_rem else []
@@ -2684,15 +2739,23 @@ class SqliteFts5SearchBackend:
         #    and honest strong vs. weak_candidates split!
         all_wids = set(work_title_scores.keys()) | set(work_node_hits.keys())
         floor = self._coverage_floor(len(orig_tokens))
-        substantive_orig = [
+        base_substantive = [
             t for t in orig_tokens if t not in _NON_SUBSTANTIVE_TOKENS and not t.isdigit()
         ]
+        domain_specific_orig = [
+            t for t in base_substantive if t not in _BOILERPLATE_FRAMING_TOKENS
+        ]
+        # Exclude generic legislative boilerplate nouns from substantive coverage
+        # denominators when at least 2 domain-specific tokens remain in the query.
+        substantive_orig = (
+            domain_specific_orig if len(domain_specific_orig) >= 2 else base_substantive
+        )
         highlight_terms = quoted_phrases + all_tokens
 
-        # Intermediate records: (score, year, wid, work, cov, matched_cnt, ranked_nodes, source_tag)
-        strong_records: list[tuple[float, int, int, dict[str, Any], float, int, list[dict[str, Any]], str]] = []
-        weak_records: list[tuple[float, float, int, dict[str, Any], float, int, list[dict[str, Any]], str]] = []
-
+        # Pre-check zero-title-overlap across all candidate works for multi-token regime guard.
+        any_candidate_subst_title_match = False
+        candidate_title_toks_map: dict[int, set[str]] = {}
+        candidate_title_cov_map: dict[int, tuple[float, int, int]] = {}
         for wid in all_wids:
             w = work_cache[wid]
             w_title_toks = work_title_tokens.get(wid, set()) | set(
@@ -2700,7 +2763,25 @@ class SqliteFts5SearchBackend:
                     f"{w.get('title') or ''} {w.get('about') or ''} {extract_title_subject(w.get('title'))}"
                 )
             )
-            title_cov, title_matched = self._token_coverage_details(orig_tokens, token_equiv, w_title_toks)
+            candidate_title_toks_map[wid] = w_title_toks
+            t_cov, t_matched = self._token_coverage_details(orig_tokens, token_equiv, w_title_toks)
+            _, subst_t_matched = self._token_coverage_details(
+                substantive_orig, token_equiv, w_title_toks
+            )
+            candidate_title_cov_map[wid] = (t_cov, t_matched, subst_t_matched)
+            if subst_t_matched > 0 or wid in alias_wid_set or wid in syn_cit_wid_set:
+                any_candidate_subst_title_match = True
+
+        quoted_phrase_missed = entire_query_quoted and not phrase_short_circuit
+
+        # Intermediate records: (score, year, wid, work, cov, matched_cnt, ranked_nodes, source_tag)
+        strong_records: list[tuple[float, int, int, dict[str, Any], float, int, list[dict[str, Any]], str]] = []
+        weak_records: list[tuple[float, float, int, dict[str, Any], float, int, list[dict[str, Any]], str]] = []
+
+        for wid in all_wids:
+            w = work_cache[wid]
+            w_title_toks = candidate_title_toks_map[wid]
+            title_cov, title_matched, subst_title_matched = candidate_title_cov_map[wid]
 
             # Ensure exact/subject bonus is also computed for works found only via nodes_fts
             t_score = work_title_scores.get(wid, 0.0)
@@ -2766,13 +2847,26 @@ class SqliteFts5SearchBackend:
             recency_bonus = 1.0 + max(0.0, min(0.15, (year_val - 1945) / 600.0))
             final_score = raw_score * (0.5 + cov) * auth_w * stat_w * recency_bonus
 
-            # Determine strong vs. weak (single-node/title coverage gate + diffuse-blob guard)
-            is_strong = True
-            if orig_tokens and wid not in alias_wid_set and wid not in syn_cit_wid_set and wid not in phrase_matched_wids:
+            # Determine strong vs. weak (single-node/title coverage gate + diffuse-blob guard +
+            # quoted-phrase miss guard + zero-title-overlap multi-token regime guard)
+            is_strong = not quoted_phrase_missed
+            if (
+                is_strong
+                and orig_tokens
+                and wid not in alias_wid_set
+                and wid not in syn_cit_wid_set
+                and wid not in phrase_matched_wids
+            ):
                 best_node_len = (
                     len(str(best_node.get("content_text") or ""))
                     if best_node is not None
                     else 0
+                )
+                subst_cov, subst_matched = self._token_coverage_details(
+                    substantive_orig, token_equiv, w_title_toks | best_node_toks
+                )
+                single_node_subst_cov, _ = self._token_coverage_details(
+                    substantive_orig, token_equiv, best_node_toks
                 )
                 if cov < floor:
                     is_strong = False
@@ -2780,17 +2874,26 @@ class SqliteFts5SearchBackend:
                     # Mirror live server.py _FloorConfig.diffuse_node_chars (50 KB):
                     # whole-document appendix/parse blobs are never confident single-node hits.
                     is_strong = False
+                elif (
+                    len(substantive_orig) >= 4
+                    and not any_candidate_subst_title_match
+                    and not exact_s
+                    and not cont_s
+                    and single_node_subst_cov < 0.75
+                ):
+                    # Zero-title-overlap multi-token regime guard: when no candidate
+                    # statute title overlaps any substantive query token and hits only
+                    # match scattered/definition/tangential clauses (< 75% single-node
+                    # substantive coverage), demote to low_confidence weak_candidates.
+                    is_strong = False
                 elif len(orig_tokens) >= 4 and not exact_s and not cont_s:
-                    subst_cov, subst_matched = self._token_coverage_details(
-                        substantive_orig, token_equiv, w_title_toks | best_node_toks
-                    )
-                    if 4 <= len(orig_tokens) <= 7 and len(substantive_orig) >= 3:
+                    if 4 <= len(orig_tokens) <= 7 and len(substantive_orig) >= 2:
                         # Require > 50% of substantive domain terms to co-occur in
                         # (title ∪ best_single_node) for 4-7 token queries so partial
-                        # 2-of-4 collisions on non-existent regimes emit low_confidence.
+                        # boilerplate/domain collisions on non-existent regimes emit low_confidence.
                         if subst_cov <= 0.50:
                             is_strong = False
-                    elif title_matched == 0 and (
+                    elif subst_title_matched == 0 and (
                         (cov < 0.60 and subst_matched < 3)
                         or (len(substantive_orig) >= 3 and subst_matched < 2)
                     ):
@@ -2841,10 +2944,11 @@ class SqliteFts5SearchBackend:
                 match_mode="phrase" if phrase_short_circuit else "fts",
                 expanded_synonyms=added_syns,
                 zero_result_reason=None,
+                phrase_matched=True if phrase_short_circuit else None,
             )
 
         # No strong matches — return honest low_confidence + weak_candidates if sub-threshold hits exist
-        if weak_records:
+        if weak_records or quoted_phrase_missed:
             weak_records.sort(key=lambda rec: (-rec[0], -rec[1], rec[2]))
             weak_hits: list[SearchHit] = []
             for _c, final_score, wid, w, cov, matched_cnt, ranked_nodes, source_tag in weak_records[:3]:
@@ -2870,11 +2974,12 @@ class SqliteFts5SearchBackend:
             return SearchResultBundle(
                 hits=[],
                 total=0,
-                match_mode="fts",
+                match_mode="phrase_miss_fallback" if quoted_phrase_missed else "fts",
                 expanded_synonyms=added_syns,
                 zero_result_reason="no_strong_match",
                 low_confidence=True,
                 weak_candidates=weak_hits,
+                phrase_matched=False if quoted_phrase_missed else None,
             )
 
         return SearchResultBundle(

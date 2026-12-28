@@ -140,6 +140,18 @@ _PARTIAL_REPEAL_NOTE_RE = re.compile(
     re.IGNORECASE,
 )
 
+_MK_QUERY_STOPWORDS: frozenset[str] = frozenset({
+    "yang", "dan", "atau", "di", "ke", "dari", "pada", "dalam", "untuk", "dengan",
+    "oleh", "tentang", "nomor", "no", "tahun", "thn", "undang", "peraturan",
+    "pemerintah", "presiden", "republik", "indonesia", "putusan", "mahkamah",
+    "konstitusi", "mk", "atas", "pasal", "ayat", "huruf", "angka", "terhadap",
+})
+
+_SECTION_PASAL_EXTRACT_RE = re.compile(
+    r"\bPasal\s+(\d+[A-Za-z]{0,2}|[IVXLCDM]+)\b",
+    re.IGNORECASE,
+)
+
 _CROSS_REF_PREFIX_RE = re.compile(
     r"(?:sebagaimana\s+dimaksud\s+(?:dalam|pada)|dimaksud\s+(?:dalam|pada)|"
     r"berdasarkan|sesuai\s+dengan(?:\s+ketentuan)?|ketentuan\s+dalam)\s*$",
@@ -1172,6 +1184,11 @@ class PasalFrozenMirror:
                 item["status_certain"] = False
             if hit.has_consolidation:
                 item["consolidation_available"] = True
+            if hit.regulation_type != "PUTUSAN_MK" and hit.status in ("dicabut", "tidak_berlaku", "diubah"):
+                changer = self._search_hit_status_changer(hit.law_id, hit.status)
+                if changer is not None:
+                    ckey, cval = changer
+                    item[ckey] = cval
             if not concise:
                 item["frbr_uri"] = hit.frbr_uri
                 item["score"] = hit.score
@@ -1227,6 +1244,9 @@ class PasalFrozenMirror:
 
         if not results and bundle.zero_result_reason:
             payload["zero_result_reason"] = bundle.zero_result_reason
+        phrase_matched = getattr(bundle, "phrase_matched", None)
+        if phrase_matched is not None:
+            payload["phrase_matched"] = phrase_matched
         if not concise:
             payload["diagnostics"] = {
                 "match_mode": bundle.match_mode,
@@ -1689,6 +1709,75 @@ class PasalFrozenMirror:
         items.sort(key=lambda item: (-(item.get("year") or 0), -int(item["id"])))
         return items
 
+    def _latest_amendments_for_fallback(
+        self,
+        work_id: int,
+        *,
+        subject_work: dict[str, Any] | None = None,
+        limit: int = 5,
+    ) -> list[dict[str, Any]]:
+        """Compact list of up to ``limit`` genuine amending instruments (citations + titles)."""
+        amenders = self._genuine_amending_works(work_id, subject_work=subject_work)
+        out: list[dict[str, Any]] = []
+        for am in amenders[:limit]:
+            aid = int(am["id"])
+            aw = self._fetch_work_by_id(aid)
+            entry: dict[str, Any] = {
+                "law_id": aid,
+                "citation": str(am.get("citation") or ""),
+                "title": str((aw or {}).get("title") or ""),
+            }
+            if am.get("year") is not None:
+                entry["year"] = int(am["year"])
+            out.append(entry)
+        return out
+
+    def _search_hit_status_changer(
+        self, work_id: int, status: str
+    ) -> tuple[str, dict[str, Any]] | None:
+        """Return compact inline ``revoked_by`` or ``latest_amender`` for a search_legal row."""
+        if "work_relationships" not in self._tables:
+            return None
+        if status == "diubah":
+            amenders = self._genuine_amending_works(work_id)
+            if not amenders:
+                return None
+            top = amenders[0]
+            return ("latest_amender", {"law_id": int(top["id"]), "citation": str(top["citation"])})
+        if status in ("dicabut", "tidak_berlaku"):
+            rel_type_col = "relationship_code" if "relationship_code" in self._rel_cols else "relationship_type"
+            rows = self._conn.execute(
+                f"""
+                SELECT source_work_id, target_work_id, LOWER({rel_type_col}) AS rtype
+                FROM work_relationships
+                WHERE (source_work_id = ? AND LOWER({rel_type_col}) = 'dicabut_oleh')
+                   OR (target_work_id = ? AND LOWER({rel_type_col}) = 'mencabut')
+                ORDER BY id ASC
+                """,
+                (work_id, work_id),
+            ).fetchall()
+            repealers: list[tuple[int, int, str]] = []
+            seen_ids: set[int] = set()
+            for r in rows:
+                src = int(r["source_work_id"])
+                tgt = int(r["target_work_id"])
+                rtype = str(r["rtype"] or "").strip().lower()
+                rid = tgt if (rtype == "dicabut_oleh" and src == work_id) else src
+                if rid == work_id or rid in seen_ids:
+                    continue
+                other = self._fetch_work_by_id(rid)
+                if other is None or other.get("content_integrity") == "body_mismatch":
+                    continue
+                seen_ids.add(rid)
+                yr = int(other["year"]) if other.get("year") is not None else 0
+                repealers.append((yr, rid, format_work_citation(other)))
+            if not repealers:
+                return None
+            repealers.sort(key=lambda item: (-item[0], -item[1]))
+            _, top_id, top_cit = repealers[0]
+            return ("revoked_by", {"law_id": top_id, "citation": top_cit})
+        return None
+
     def _build_upstream_parent_warnings(
         self,
         work: dict[str, Any],
@@ -1925,11 +2014,15 @@ class PasalFrozenMirror:
             if "conditional_meaning" in self._cdap_cols
             else ("verdict_note" if "verdict_note" in self._cdap_cols else "NULL")
         )
+        sub_scopes_expr = (
+            "sub_scopes_json" if "sub_scopes_json" in self._cdap_cols else "NULL AS sub_scopes_json"
+        )
         if target_work_id is not None:
             if "base_law_work_id" in self._cdap_cols:
                 rows = self._conn.execute(
                     f"""
-                    SELECT {pasal_col} AS pasal, effect_type, {note_col} AS verdict_note, {law_col} AS target_work_id
+                    SELECT {pasal_col} AS pasal, effect_type, {note_col} AS verdict_note,
+                           {sub_scopes_expr}, {law_col} AS target_work_id
                     FROM court_decision_affected_pasal
                     WHERE decision_work_id = ? AND ({law_col} = ? OR base_law_work_id = ?)
                     ORDER BY id ASC
@@ -1939,7 +2032,8 @@ class PasalFrozenMirror:
             else:
                 rows = self._conn.execute(
                     f"""
-                    SELECT {pasal_col} AS pasal, effect_type, {note_col} AS verdict_note, {law_col} AS target_work_id
+                    SELECT {pasal_col} AS pasal, effect_type, {note_col} AS verdict_note,
+                           {sub_scopes_expr}, {law_col} AS target_work_id
                     FROM court_decision_affected_pasal
                     WHERE decision_work_id = ? AND {law_col} = ?
                     ORDER BY id ASC
@@ -1949,7 +2043,8 @@ class PasalFrozenMirror:
         else:
             rows = self._conn.execute(
                 f"""
-                SELECT {pasal_col} AS pasal, effect_type, {note_col} AS verdict_note, {law_col} AS target_work_id
+                SELECT {pasal_col} AS pasal, effect_type, {note_col} AS verdict_note,
+                       {sub_scopes_expr}, {law_col} AS target_work_id
                 FROM court_decision_affected_pasal
                 WHERE decision_work_id = ?
                 ORDER BY id ASC
@@ -1963,6 +2058,9 @@ class PasalFrozenMirror:
                 "pasal": str(r["pasal"]),
                 "effect_type": eff_type,
             }
+            raw_sub = _parse_json_field(r["sub_scopes_json"], None)
+            if isinstance(raw_sub, list) and raw_sub:
+                entry["sub_scopes"] = [str(x) for x in raw_sub if x is not None]
             if eff_type.strip().lower() == "partially_struck":
                 entry["effect_note"] = (
                     "Sebagian kata/frasa dihapus atau diubah oleh MK; ketentuan ini tetap berlaku "
@@ -1973,6 +2071,172 @@ class PasalFrozenMirror:
                 entry["note"] = str(r["verdict_note"])
             out.append(entry)
         return out
+
+    def _mk_warnings_for_work(
+        self, work_id: int
+    ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, list[dict[str, Any]]], list[dict[str, Any]]]:
+        """Load compact active MK warnings indexed by Pasal for inline ``read_law`` attachment."""
+        if (
+            "court_decision_affected_pasal" not in self._tables
+            or "court_decision_meta" not in self._tables
+        ):
+            return {}, {}, []
+        law_col = "law_work_id" if "law_work_id" in self._cdap_cols else "target_work_id"
+        pasal_col = "pasal_number" if "pasal_number" in self._cdap_cols else "pasal"
+        note_col = (
+            "cdap.conditional_meaning"
+            if "conditional_meaning" in self._cdap_cols
+            else ("cdap.verdict_note" if "verdict_note" in self._cdap_cols else "NULL")
+        )
+        sub_scopes_expr = (
+            "cdap.sub_scopes_json" if "sub_scopes_json" in self._cdap_cols else "NULL AS sub_scopes_json"
+        )
+        kind_expr = "cdap.kind" if "kind" in self._cdap_cols else "'pasal' AS kind"
+        cdap_amar_expr = "cdap.amar AS ap_amar" if "amar" in self._cdap_cols else "NULL AS ap_amar"
+
+        if "base_law_work_id" in self._cdap_cols:
+            where_law = f"(cdap.{law_col} = ? OR cdap.base_law_work_id = ?)"
+            params: tuple[Any, ...] = (work_id, work_id)
+        else:
+            where_law = f"cdap.{law_col} = ?"
+            params = (work_id,)
+
+        rows = self._conn.execute(
+            f"""
+            SELECT cdap.{pasal_col} AS pasal,
+                   cdap.effect_type AS effect_type,
+                   {note_col} AS conditional_meaning,
+                   {sub_scopes_expr},
+                   {kind_expr},
+                   {cdap_amar_expr},
+                   cdm.perkara_number AS perkara_number,
+                   cdm.amar AS cdm_amar,
+                   cdm.decision_kind AS decision_kind,
+                   cdm.decided_at AS decided_at,
+                   cdm.work_id AS decision_work_id
+            FROM court_decision_affected_pasal cdap
+            JOIN court_decision_meta cdm ON cdm.work_id = cdap.decision_work_id
+            WHERE {where_law}
+              AND LOWER(cdm.lane) IN ('puu', 'skln', 'phpu', 'phpkada')
+            ORDER BY COALESCE(cdm.decided_at, '') DESC, cdm.work_id DESC, cdap.id ASC
+            """,
+            params,
+        ).fetchall()
+
+        body_by_pasal: dict[str, list[dict[str, Any]]] = {}
+        penj_by_pasal: dict[str, list[dict[str, Any]]] = {}
+        whole_law: list[dict[str, Any]] = []
+
+        for r in rows:
+            dec_kind = str(r["decision_kind"] or "putusan").strip().lower()
+            amar = str(r["ap_amar"] or r["cdm_amar"] or "").strip().lower()
+            eff = str(r["effect_type"] or "").strip().lower()
+            if dec_kind != "putusan" or amar in DISMISSED_AMARS or not eff:
+                continue
+            warning: dict[str, Any] = {
+                "perkara_number": str(r["perkara_number"] or ""),
+                "amar": amar or None,
+                "effect_type": eff,
+            }
+            raw_sub = _parse_json_field(r["sub_scopes_json"], None)
+            if isinstance(raw_sub, list) and raw_sub:
+                warning["sub_scopes"] = [str(x) for x in raw_sub if x is not None]
+            cond = str(r["conditional_meaning"] or "").strip()
+            if cond:
+                warning["conditional_meaning"] = make_bounded_snippet(cond, max_len=280)
+
+            pasal_tok = str(r["pasal"] or "").strip().upper()
+            pasal_tok = re.sub(r"^PASAL\s+", "", pasal_tok).strip()
+            kind_val = str(r["kind"] or "pasal").strip().lower()
+            if eff in ("whole_law_struck", "whole_law_conditional") or pasal_tok in ("", "*"):
+                whole_law.append(warning)
+            elif "penjelasan" in kind_val:
+                penj_by_pasal.setdefault(pasal_tok, []).append(warning)
+            else:
+                body_by_pasal.setdefault(pasal_tok, []).append(warning)
+
+        return body_by_pasal, penj_by_pasal, whole_law
+
+    def _attach_mk_warnings_to_sections(
+        self, work_id: int, sections: list[dict[str, Any]]
+    ) -> None:
+        """Attach compact ``mk_warnings`` onto matching Pasal/Penjelasan Pasal sections."""
+        if not sections:
+            return
+        body_by_pasal, penj_by_pasal, whole_law = self._mk_warnings_for_work(work_id)
+        if not body_by_pasal and not penj_by_pasal and not whole_law:
+            return
+        for sec in sections:
+            st = str(sec.get("type") or "").strip().lower()
+            is_penj = st in ("penjelasan_pasal", "penjelasan_ayat")
+            is_body_prov = st in ("pasal", "ayat", "angka", "huruf", "butir")
+            if not (is_penj or is_body_prov):
+                continue
+
+            pasal_keys: list[str] = []
+            num_raw = str(sec.get("number") or "").strip().upper()
+            if st in ("pasal", "penjelasan_pasal") and num_raw:
+                pasal_keys.append(num_raw)
+            lbl = str(sec.get("label") or "")
+            for m in _SECTION_PASAL_EXTRACT_RE.finditer(lbl):
+                pk = m.group(1).strip().upper()
+                if pk not in pasal_keys:
+                    pasal_keys.append(pk)
+
+            bucket = penj_by_pasal if is_penj else body_by_pasal
+            matched: list[dict[str, Any]] = []
+            seen_sig: set[tuple[str, str, str]] = set()
+            for pk in pasal_keys:
+                for w in bucket.get(pk, ()):
+                    sig = (
+                        str(w.get("perkara_number") or ""),
+                        str(w.get("effect_type") or ""),
+                        str(w.get("sub_scopes") or ""),
+                    )
+                    if sig not in seen_sig:
+                        seen_sig.add(sig)
+                        matched.append(dict(w))
+            if is_body_prov:
+                for w in whole_law:
+                    sig = (
+                        str(w.get("perkara_number") or ""),
+                        str(w.get("effect_type") or ""),
+                        "",
+                    )
+                    if sig not in seen_sig:
+                        seen_sig.add(sig)
+                        matched.append(dict(w))
+            if matched:
+                sec["mk_warnings"] = matched[:5]
+
+    def _mk_read_decision_meta(
+        self, work_id: int, nodes: list[dict[str, Any]]
+    ) -> dict[str, Any] | None:
+        """Compact ``decision_meta`` fast-read header for ``read_law(PUTUSAN_MK)``."""
+        if "court_decision_meta" not in self._tables:
+            return None
+        row = self._conn.execute(
+            "SELECT * FROM court_decision_meta WHERE work_id = ?", (work_id,)
+        ).fetchone()
+        if not row:
+            return None
+        cd = self._row_dict(row) or {}
+        amar_raw = str(cd.get("amar_text") or "").strip()
+        if not amar_raw:
+            for n in nodes:
+                if str(n.get("node_type") or "").strip().lower() == "amar":
+                    amar_raw = self._render_node_subtree_text(nodes, n)
+                    if amar_raw:
+                        break
+        if not amar_raw:
+            amar_raw = str(cd.get("summary") or "").strip()
+        return {
+            "perkara_number": cd.get("perkara_number"),
+            "amar": cd.get("amar"),
+            "decided_at": str(cd["decided_at"]) if cd.get("decided_at") else None,
+            "amar_summary": make_bounded_snippet(amar_raw, max_len=600) if amar_raw else None,
+            "affected_pasals": self._affected_pasals_for_decision(work_id)[:20],
+        }
 
     def _mk_decision_meta_block(self, work_id: int) -> dict[str, Any] | None:
         if "court_decision_meta" not in self._tables:
@@ -2112,12 +2376,22 @@ class PasalFrozenMirror:
                 )
             parsed_specs.append(spec)
 
-        # Load nodes from either consolidated tree (versi='terkini') or document_nodes (versi='asli')
+        # Load nodes from either consolidated tree (versi='terkini') or document_nodes (versi='asli').
+        # Graceful versi='terkini' fallback: when no published consolidation exists yet, serve
+        # versi='asli' with explicit fallback metadata + latest amending citations rather than an error.
         consolidation_meta: dict[str, Any] = {}
+        terkini_fallback = False
+        fallback_amendments: list[dict[str, Any]] = []
+        effective_versi = versi_val
         if versi_val == "terkini":
             nodes, consolidation_meta, cv_err = self._load_consolidated_nodes(wid)
             if cv_err is not None:
-                return cv_err
+                terkini_fallback = True
+                effective_versi = "asli"
+                nodes = self._load_asli_nodes(wid)
+                fallback_amendments = self._latest_amendments_for_fallback(
+                    wid, subject_work=work, limit=5
+                )
         else:
             nodes = self._load_asli_nodes(wid)
 
@@ -2178,6 +2452,9 @@ class PasalFrozenMirror:
             {k: v for k, v in s.items() if not k.startswith("_")}
             for s in sections
         ]
+        is_mk_work = self._work_reg_type(work) == "PUTUSAN_MK"
+        if not is_mk_work:
+            self._attach_mk_warnings_to_sections(wid, clean_sections)
         if include_law_metadata:
             law_block = self._law_ref_block(work, concise=concise, include_consolidation=True)
         else:
@@ -2186,10 +2463,32 @@ class PasalFrozenMirror:
         base_payload: dict[str, Any] = {
             "law": law_block,
             "selector": raw_sel,
-            "versi": versi_val,
+            "versi": effective_versi,
         }
         if versi_val == "terkini":
-            base_payload.update(consolidation_meta)
+            if terkini_fallback:
+                base_payload["requested_versi"] = "terkini"
+                base_payload["served_versi"] = "asli"
+                base_payload["consolidation_available"] = False
+                base_payload["latest_amendments"] = fallback_amendments
+                if fallback_amendments:
+                    am_cits = ", ".join(a["citation"] for a in fallback_amendments if a.get("citation"))
+                    base_payload["note"] = (
+                        "No published consolidated text (versi='terkini') exists yet for this law; "
+                        f"serving original text (versi='asli') together with latest_amendments ({am_cits}). "
+                        "Inspect those amending instruments for subsequent modifications."
+                    )
+                else:
+                    base_payload["note"] = (
+                        "No published consolidated text (versi='terkini') exists yet for this law; "
+                        "serving original text (versi='asli')."
+                    )
+            else:
+                base_payload.update(consolidation_meta)
+        if is_mk_work:
+            dec_meta = self._mk_read_decision_meta(wid, nodes)
+            if dec_meta is not None:
+                base_payload["decision_meta"] = dec_meta
         matched_vias = [
             str(s["matched_via"]) for s in clean_sections if s.get("matched_via")
         ]
@@ -3071,6 +3370,42 @@ class PasalFrozenMirror:
                 payload["notices"] = notices
             return self._enforce_budget(payload, trim_key="results")
 
+        # 1b. Statute-citation auto-scoping when query contains a clean statute citation
+        #     (e.g. 'PP 49 Tahun 1990', 'UU 13/2003') and reviewed_law is unset — prevents
+        #     OR-matching 'tahun'/'1990' across thousands of unrelated MK rulings!
+        pasal_priority: str | None = None
+        if q_str and reviewed_work_id is None:
+            parsed_cit = parse_citation_query(q_str)
+            if parsed_cit is not None and parsed_cit.kind in ("statute", "uud"):
+                cit_works = self._sqlite_backend._resolve_citation_works(parsed_cit)
+                topic_rem = (parsed_cit.topic_remainder or "").strip()
+                if cit_works:
+                    rw = self._fetch_work_by_id(int(cit_works[0]["id"])) or cit_works[0]
+                    reviewed_work_id = int(rw["id"])
+                    reviewed_header = {
+                        "law_id": reviewed_work_id,
+                        "citation": format_work_citation(rw),
+                        "title": str(rw.get("title") or ""),
+                    }
+                    direct_ids, via_amending_by_decision = self._collect_mk_decision_ids_with_amenders(
+                        reviewed_work_id, subject_work=rw
+                    )
+                    reviewing_ids = direct_ids | set(via_amending_by_decision.keys())
+                    pasal_priority = parsed_cit.pasal
+                    q_str = topic_rem
+                elif not topic_rem:
+                    return {
+                        "results": [],
+                        "total": 0,
+                        "zero_result_reason": "statute_not_found",
+                        "message": (
+                            f"No national statute matched {parsed_cit.raw_match!r} "
+                            "to look up reviewing MK decisions."
+                        ),
+                    }
+                else:
+                    q_str = topic_rem
+
         # 2. Structured filter + optional topic query across MK decisions
         sql = "SELECT * FROM court_decision_meta WHERE LOWER(lane) IN ('puu', 'skln', 'phpu', 'phpkada')"
         params: list[Any] = []
@@ -3107,7 +3442,9 @@ class PasalFrozenMirror:
         rows = [self._row_dict(r) or {} for r in self._conn.execute(sql, params).fetchall()]
 
         if q_str:
-            q_toks = [t for t in re.findall(r"[a-z0-9]{2,}", q_str.casefold())]
+            raw_toks = [t for t in re.findall(r"[a-z0-9]{2,}", q_str.casefold())]
+            filtered_toks = [t for t in raw_toks if t not in _MK_QUERY_STOPWORDS]
+            q_toks = list(dict.fromkeys(filtered_toks or raw_toks))
             # Score against court_decision_meta fields + FTS hits on PUTUSAN_MK works
             fts_scores: dict[int, float] = {}
             fts_bundle = self._backend.search(q_str, regulation_types=["PUTUSAN_MK"], limit=20)
@@ -3131,6 +3468,20 @@ class PasalFrozenMirror:
                     scored_rows.append((score, cd))
             scored_rows.sort(key=lambda pair: (-pair[0], -(pair[1].get("year") or 0)))
             rows = [cd for _, cd in scored_rows]
+
+        if pasal_priority and rows:
+            p_want = pasal_priority.strip().upper()
+            def _pasal_match_priority(cd: dict[str, Any]) -> int:
+                did = int(cd["work_id"])
+                via_info = via_amending_by_decision.get(did)
+                t_wid = via_info[0] if via_info is not None else reviewed_work_id
+                affs = self._affected_pasals_for_decision(did, target_work_id=t_wid)
+                for ap in affs:
+                    ap_num = re.sub(r"^PASAL\s+", "", str(ap.get("pasal") or "").strip().upper()).strip()
+                    if ap_num == p_want:
+                        return 0
+                return 1
+            rows.sort(key=_pasal_match_priority)
 
         formatted = []
         for cd in rows[:safe_limit]:

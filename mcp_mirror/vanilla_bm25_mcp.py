@@ -12,6 +12,7 @@ Exposes ONLY 2 raw-text tools over the frozen ``retrieval_snapshot.sqlite``:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -164,10 +165,8 @@ class VanillaBM25Mirror:
             conns = list(self._conns)
             self._conns.clear()
         for c in conns:
-            try:
+            with contextlib.suppress(sqlite3.Error):
                 c.close()
-            except sqlite3.Error:
-                pass
         if hasattr(self._local, "conn"):
             self._local.conn = None
 

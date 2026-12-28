@@ -1252,7 +1252,7 @@ def test_law_scoped_search_pasal_ranking_alnum_fallback_and_embedded_read_law(
     top_hit = sr_topic["results"][0]
     assert top_hit.get("node_type") in ("pasal", "ayat", "angka")
     assert top_hit.get("pasal") and top_hit["pasal"] != "Menimbang"
-    assert any("Pasal 10 ayat (1)" == r.get("pasal") for r in sr_topic["results"])
+    assert any(r.get("pasal") == "Pasal 10 ayat (1)" for r in sr_topic["results"])
 
     # 2. Alphanumeric article token ("60B" and "Pasal 60B") succeeds on first call
     #    even though node 4004 was deliberately omitted from document_nodes_fts!
