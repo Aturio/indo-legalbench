@@ -1196,6 +1196,8 @@ class PasalFrozenMirror:
             trim_order = [
                 "implemented_by",
                 "related",
+                "reviewed_by",
+                "reviews",
                 "implements",
                 "ratifies",
                 "ratified_by",
@@ -1204,17 +1206,18 @@ class PasalFrozenMirror:
                 "revoked_by",
                 "amended_by",
             ]
-            while len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) > 24_000:
-                trimmed_any = False
-                for rkey in trim_order:
-                    rlist = trimmed_rels.get(rkey)
-                    if isinstance(rlist, list) and len(rlist) > 5:
-                        trimmed_rels[rkey] = rlist[: max(5, len(rlist) // 2)]
-                        payload["relationships_truncated"] = True
-                        trimmed_any = True
+            for min_keep in (5, 3, 1):
+                while len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) > 24_000:
+                    trimmed_any = False
+                    for rkey in trim_order:
+                        rlist = trimmed_rels.get(rkey)
+                        if isinstance(rlist, list) and len(rlist) > min_keep:
+                            trimmed_rels[rkey] = rlist[: max(min_keep, len(rlist) // 2)]
+                            payload["relationships_truncated"] = True
+                            trimmed_any = True
+                            break
+                    if not trimmed_any:
                         break
-                if not trimmed_any:
-                    break
             return self._enforce_budget(payload, trim_key="constitutional_court_rulings")
 
         # detail == "summary"

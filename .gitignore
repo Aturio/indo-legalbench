@@ -1,6 +1,7 @@
 # Local artifacts & SQLite snapshots (distributed via GHCR images & GitHub Releases)
 .artifacts/
 .private-test-vault/
+.private-test-vault-v1.1/
 data/
 *.sqlite
 *.sqlite.zst
