@@ -1,0 +1,3 @@
+FROM ghcr.io/aturio/indo-legalbench-verifier:v1.0-id@sha256:0000000000000000000000000000000000000000000000000000000000000001
+RUN mkdir -p /app
+COPY . /tests/

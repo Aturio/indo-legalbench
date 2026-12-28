@@ -1,0 +1,26 @@
+# Local artifacts & SQLite snapshots (distributed via GHCR images & GitHub Releases)
+.artifacts/
+.private-test-vault/
+data/
+*.sqlite
+*.sqlite.zst
+*.sqlite-wal
+*.sqlite-shm
+
+# Evaluation runs
+jobs/
+
+# Python / virtualenv / caches
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+dist/
+build/
+*.egg-info/
+.env
+.env.*
+!.env.example
