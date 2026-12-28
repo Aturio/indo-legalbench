@@ -31,10 +31,12 @@ from typing import Annotated, Any, Literal
 from pydantic import Field
 
 from .search_backend import (
+    ParsedCitationQuery,
     SearchBackend,
     SqliteFts5SearchBackend,
     detect_perkara_number,
     format_work_citation,
+    is_exact_subject_match,
     joined_docket_component_keys,
     make_bounded_snippet,
     normalize_indonesian_query,
@@ -707,6 +709,22 @@ class PasalFrozenMirror:
                 if parsed.kind == "uud":
                     return (self._fetch_work_by_id(int(works[0]["id"])), works, "citation_uud")
                 return (None, works[:5], "ambiguous_citation")
+            # Cross-instrument UU -> PERPPU low-confidence hint (never silently auto-resolve)
+            if (
+                parsed.kind == "statute"
+                and parsed.regulation_type == "UU"
+                and parsed.number
+                and parsed.year
+            ):
+                perppu_parsed = ParsedCitationQuery(
+                    kind="statute",
+                    regulation_type="PERPPU",
+                    number=parsed.number,
+                    year=parsed.year,
+                )
+                perppu_works = self._sqlite_backend._resolve_citation_works(perppu_parsed)
+                if perppu_works:
+                    return (None, perppu_works[:3], "citation_statute_miss_perppu_hint")
             return (None, [], f"citation_{parsed.kind}_miss")
 
         # Approved work_aliases
@@ -724,12 +742,29 @@ class PasalFrozenMirror:
         if len(bundle.hits) > 1:
             top = bundle.hits[0]
             second = bundle.hits[1]
+            cand_works = [
+                w
+                for h in bundle.hits[:5]
+                if (w := self._fetch_work_by_id(h.law_id)) is not None
+            ]
+            top_work = cand_works[0] if cand_works else None
+            exact_matches = [w for w in cand_works if is_exact_subject_match(w, ref_str)]
+            active_exact = [
+                w
+                for w in exact_matches
+                if self._work_status(w) not in ("dicabut", "tidak_berlaku")
+            ]
+            top_is_exact = top_work is not None and is_exact_subject_match(top_work, ref_str)
+            # Never auto-select a non-title-matching omnibus law over an exact title-subject match
+            if exact_matches and not top_is_exact:
+                if len(active_exact) == 1:
+                    return (active_exact[0], [], "title_exact_subject")
+                ordered = exact_matches + [w for w in cand_works if w not in exact_matches]
+                return (None, ordered[:5], "ambiguous_title")
             # Auto-select if clear exact-title / dominant score winner
-            if top.score >= second.score * 1.65:
-                w = self._fetch_work_by_id(top.law_id)
-                return (w, [], "title_fts_dominant")
-            cands = [self._fetch_work_by_id(h.law_id) for h in bundle.hits[:5]]
-            return (None, [c for c in cands if c is not None], "ambiguous_title")
+            if top_work is not None and top.score >= second.score * 1.65:
+                return (top_work, [], "title_fts_dominant")
+            return (None, cand_works[:5], "ambiguous_title")
 
         return (None, [], "not_found")
 
@@ -760,7 +795,7 @@ class PasalFrozenMirror:
         work, cands, method = self._resolve_single_reference(law)
         if work is not None:
             return (work, None)
-        if cands:
+        if cands and method != "citation_statute_miss_perppu_hint":
             cand_refs = [
                 {
                     "law_id": int(c["id"]),
@@ -779,6 +814,21 @@ class PasalFrozenMirror:
                     candidates=cand_refs,
                 ),
             )
+        perppu_cands = (
+            [
+                {
+                    "law_id": int(c["id"]),
+                    "citation": format_work_citation(c),
+                    "title": str(c.get("title") or ""),
+                    "status": self._work_status(c),
+                    "confidence": "low",
+                    "match_hint": "cross_instrument_perppu",
+                }
+                for c in cands[:3]
+            ]
+            if cands and method == "citation_statute_miss_perppu_hint"
+            else None
+        )
         return (
             None,
             _make_error(
@@ -786,6 +836,7 @@ class PasalFrozenMirror:
                 message=f"Could not find law matching {law!r} in the frozen national snapshot.",
                 suggestion="Check the number/year or use search_legal to find the governing national statute.",
                 example_call=f"search_legal(query={json.dumps(str(law))})",
+                candidates=perppu_cands,
                 extra={"diagnostics": {"method": method}},
             ),
         )
@@ -870,13 +921,18 @@ class PasalFrozenMirror:
     def _resolve_one_payload(self, ref_text: str, *, concise: bool) -> dict[str, Any]:
         work, cands, method = self._resolve_single_reference(ref_text)
         if work is None:
+            is_perppu_hint = method == "citation_statute_miss_perppu_hint"
             out: dict[str, Any] = {
                 "resolved": False,
-                "error_code": "ambiguous_law" if cands else "law_not_found",
+                "error_code": "law_not_found" if (is_perppu_hint or not cands) else "ambiguous_law",
                 "message": (
-                    f"Ambiguous reference {ref_text!r}."
-                    if cands
-                    else f"No national law or MK decision matched {ref_text!r}."
+                    f"No UU matched {ref_text!r}; a matching PERPPU exists in the catalog (low-confidence candidate hint)."
+                    if is_perppu_hint
+                    else (
+                        f"Ambiguous reference {ref_text!r}."
+                        if cands
+                        else f"No national law or MK decision matched {ref_text!r}."
+                    )
                 ),
                 "diagnostics": {"method": method},
             }
@@ -887,6 +943,11 @@ class PasalFrozenMirror:
                         "citation": format_work_citation(c),
                         "title": str(c.get("title") or ""),
                         "status": self._work_status(c),
+                        **(
+                            {"confidence": "low", "match_hint": "cross_instrument_perppu"}
+                            if is_perppu_hint
+                            else {}
+                        ),
                     }
                     for c in cands[:5]
                 ]
@@ -924,9 +985,10 @@ class PasalFrozenMirror:
         year_to: int | None = None,
         status: list[str] | None = None,
         limit: int = 10,
+        offset: int = 0,
         response_format: str = "concise",
     ) -> dict[str, Any]:
-        """Search Indonesian national laws with filters, synonym expansion, and auto-scoping."""
+        """Search Indonesian national laws with filters, synonym expansion, pagination, and auto-scoping."""
         with self._lock:
             return self._search_legal_impl(
                 query=query,
@@ -938,6 +1000,7 @@ class PasalFrozenMirror:
                 year_to=year_to,
                 status=status,
                 limit=limit,
+                offset=offset,
                 response_format=response_format,
             )
 
@@ -952,6 +1015,7 @@ class PasalFrozenMirror:
         year_to: int | None = None,
         status: list[str] | None = None,
         limit: int = 10,
+        offset: int = 0,
         response_format: str = "concise",
     ) -> dict[str, Any]:
         concise = (response_format or "concise").strip().lower() != "detailed"
@@ -1004,6 +1068,7 @@ class PasalFrozenMirror:
                 norm_status = None
 
         safe_limit = max(1, min(int(limit or 10), 20))
+        safe_offset = 0 if isinstance(offset, bool) else max(0, min(int(offset or 0), 200))
 
         # Resolve optional `law` scope
         scoped_work: dict[str, Any] | None = None
@@ -1030,7 +1095,8 @@ class PasalFrozenMirror:
                     suggestion="Use resolve_law to verify the law_id.",
                 )
 
-        q_clean = normalize_indonesian_query(query)
+        q_raw = str(query or "").strip()
+        q_clean = normalize_indonesian_query(q_raw)
         if not q_clean:
             return _make_error(
                 error_code="empty_query",
@@ -1038,24 +1104,44 @@ class PasalFrozenMirror:
                 suggestion="Pass 2-8 Indonesian legal keywords or a statute citation.",
             )
 
-        bundle = self._backend.search(
-            q_clean,
-            law_id=effective_law_id,
-            regulation_types=regulation_types,
-            year=year,
-            year_from=None if year is not None else year_from,
-            year_to=None if year is not None else year_to,
-            status=norm_status,
-            limit=safe_limit,
-        )
+        # Preserve quotes & explicit OR when calling search backend
+        try:
+            bundle = self._backend.search(
+                q_raw,
+                law_id=effective_law_id,
+                regulation_types=regulation_types,
+                year=year,
+                year_from=None if year is not None else year_from,
+                year_to=None if year is not None else year_to,
+                status=norm_status,
+                limit=safe_limit,
+                offset=safe_offset,
+            )
+        except TypeError:
+            bundle = self._backend.search(
+                q_raw,
+                law_id=effective_law_id,
+                regulation_types=regulation_types,
+                year=year,
+                year_from=None if year is not None else year_from,
+                year_to=None if year is not None else year_to,
+                status=norm_status,
+                limit=safe_limit,
+            )
 
         # If a custom backend returned no hits for a law-scoped search, fall back to
         # direct within-law node search (supports alphanumeric article tokens like 60B).
-        if effective_law_id is not None and not bundle.hits and self._backend is not self._sqlite_backend:
+        if (
+            effective_law_id is not None
+            and not bundle.hits
+            and bundle.total == 0
+            and self._backend is not self._sqlite_backend
+        ):
             bundle = self._sqlite_backend.search(
-                q_clean,
+                q_raw,
                 law_id=effective_law_id,
                 limit=safe_limit,
+                offset=safe_offset,
             )
 
         results: list[dict[str, Any]] = []
@@ -1074,6 +1160,12 @@ class PasalFrozenMirror:
             }
             if hit.pasal:
                 item["pasal"] = hit.pasal
+            if (
+                scoped_work is None
+                and len(getattr(hit, "matching_pasals", None) or []) >= 2
+                and not getattr(hit, "body_suppressed", False)
+            ):
+                item["matching_pasals"] = list(hit.matching_pasals[:3])
             if scoped_work is not None and hit.node_type:
                 item["node_type"] = hit.node_type
             if not hit.status_certain:
@@ -1102,6 +1194,37 @@ class PasalFrozenMirror:
                 "One or more matched laws have a published consolidated text; "
                 "pass versi='terkini' to read_law to read consolidated articles."
             )
+
+        low_conf = bool(getattr(bundle, "low_confidence", False))
+        weak_cands = list(getattr(bundle, "weak_candidates", None) or [])
+        if low_conf:
+            payload["low_confidence"] = True
+            if weak_cands:
+                payload["weak_candidates"] = [
+                    {
+                        "law_id": wc.law_id,
+                        "citation": wc.citation,
+                        "title": wc.title,
+                        "regulation_type": wc.regulation_type,
+                        "year": wc.year,
+                        "status": wc.status,
+                        "relevance_score": round(min(1.0, float(getattr(wc, "coverage", 0.0))), 2),
+                        "match_quality": {
+                            "coverage": round(float(getattr(wc, "coverage", 0.0)), 2),
+                            "tokens_matched": int(getattr(wc, "tokens_matched", 0)),
+                            "tokens_total": int(getattr(wc, "tokens_total", 0)),
+                        },
+                        **({"pasal": wc.pasal} if wc.pasal else {}),
+                        "snippet": wc.snippet[:200],
+                    }
+                    for wc in weak_cands[:3]
+                ]
+            payload["guidance"] = (
+                "No result cleared the relevance floor — weak_candidates lists "
+                "the closest sub-threshold matches with ABSOLUTE (coverage-based) "
+                "scores; verify before citing, or refine the query."
+            )
+
         if not results and bundle.zero_result_reason:
             payload["zero_result_reason"] = bundle.zero_result_reason
         if not concise:
@@ -1109,7 +1232,28 @@ class PasalFrozenMirror:
                 "match_mode": bundle.match_mode,
                 "expanded_synonyms": bundle.expanded_synonyms,
             }
-        return self._enforce_budget(payload, trim_key="results")
+
+        # Honest post-budget pagination parity (anti-skip invariant: trim to 26 KiB FIRST)
+        def _populate_pagination() -> None:
+            shown = len(payload["results"])
+            more_available = bundle.total > (safe_offset + shown)
+            has_more = bool(more_available and (safe_offset + shown < 200) and shown > 0)
+            payload["has_more"] = has_more
+            if safe_offset > 0:
+                payload["offset"] = safe_offset
+            else:
+                payload.pop("offset", None)
+            if has_more:
+                payload["next_offset"] = safe_offset + shown
+            else:
+                payload.pop("next_offset", None)
+
+        self._enforce_budget(payload, trim_key="results")
+        _populate_pagination()
+        if _json_byte_len(payload) > V2_MAX_JSON_BYTES:
+            self._enforce_budget(payload, trim_key="results")
+            _populate_pagination()
+        return payload
 
     # =======================================================================
     # Tool 3: get_law_context
@@ -3274,6 +3418,10 @@ def create_mcp_server(
             int,
             Field(description="Max results (1-20)."),
         ] = 10,
+        offset: Annotated[
+            int,
+            Field(description="Result offset (0-200)."),
+        ] = 0,
         response_format: Annotated[
             Literal["concise", "detailed"],
             Field(description="'concise' (default) or 'detailed'."),
@@ -3291,6 +3439,7 @@ def create_mcp_server(
                 year_to=year_to,
                 status=status,
                 limit=limit,
+                offset=offset,
                 response_format=response_format,
             )
         )
