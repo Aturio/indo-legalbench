@@ -252,6 +252,11 @@ LEGAL_SYNONYMS: dict[str, tuple[str, ...]] = {
     "ojk": ("otoritas jasa keuangan",),
     "pojk": ("peraturan otoritas jasa keuangan",),
     "seojk": ("surat edaran otoritas jasa keuangan",),
+    "pbi": ("peraturan bank indonesia",),
+    "peraturan mk": ("peraturan mahkamah konstitusi",),
+    "peraturan mahkamah konstitusi": ("peraturan mk",),
+    "perppu": ("perpu", "peraturan pemerintah pengganti undang-undang"),
+    "perpu": ("perppu", "peraturan pemerintah pengganti undang-undang"),
     "ppat": ("pejabat pembuat akta tanah",),
     "darah tinggi": ("hipertensi",),
     "kencing manis": ("diabetes melitus",),
@@ -280,7 +285,7 @@ _EYD_EXPLICIT_PAIRS: dict[str, tuple[str, ...]] = {
     "kwalifikasi": ("kualifikasi",),
 }
 
-# Authority weights reflecting Indonesia's hierarchy of norms (UU 12/2011 Pasal 7)
+# Authority weights reflecting Indonesia's hierarchy of norms (UU 12/2011 Pasal 7-8)
 AUTHORITY_WEIGHTS: dict[str, float] = {
     "UUD": 1.32,
     "TAP_MPR": 1.24,
@@ -290,7 +295,16 @@ AUTHORITY_WEIGHTS: dict[str, float] = {
     "PENPRES": 1.14,
     "PP": 1.10,
     "PERPRES": 1.06,
+    "PERATURAN_MK": 1.04,
+    "PERMA": 1.04,
+    "PMK": 1.00,
+    "PERMEN": 1.00,
+    "PERMENKUM": 1.00,
+    "PERMENKUMHAM": 1.00,
     "PUTUSAN_MK": 1.00,
+    "POJK": 0.98,
+    "PBI": 0.98,
+    "SE": 0.90,
 }
 
 # Force-status multipliers aligned with live Typesense _STATUS_MULTIPLIER
@@ -349,6 +363,17 @@ _SUBJECT_STOPWORDS: frozenset[str] = frozenset({
 _FIRST_TENTANG_RE = re.compile(r"\btentang\b(.*)$", re.IGNORECASE | re.DOTALL)
 _QUOTED_PHRASE_RE = re.compile(r'"([^"]+)"')
 _QUOTED_OR_RE = re.compile(r'"\s+OR\s+"')
+_MK_RULE_CUE_RE = re.compile(
+    r"\b(?:mahkamah\s+konstitusi|pengujian\s+undang|tata\s+beracara|"
+    r"perselisihan\s+hasil|pemilihan\s+umum|pemilihan\s+gubernur|"
+    r"sengketa\s+kewenangan|skln|phpu|phpkada|pasca\s+putusan)\b",
+    re.IGNORECASE,
+)
+_KEMENKEU_CUE_RE = re.compile(
+    r"\b(?:pajak|keuangan|anggaran|apbn|apbd|bea|cukai|pnbp|tarif|fiskal|"
+    r"bendahara|menteri\s+keuangan|permenkeu|kemenkeu)\b",
+    re.IGNORECASE,
+)
 
 _SUBSTANTIVE_BODY_NODE_TYPES: frozenset[str] = frozenset({
     "pasal", "ayat", "huruf", "angka", "butir", "penjelasan_pasal", "penjelasan_ayat", "amar",
@@ -366,6 +391,48 @@ NATIONAL_REGULATION_TYPES: frozenset[str] = frozenset({
     "PUTUSAN_MK",
 })
 
+# v2.0-id sectoral & court-rule types enabled dynamically when present in the loaded snapshot
+SECTORAL_REGULATION_TYPES: frozenset[str] = frozenset({
+    "PMK",
+    "PERATURAN_MK",
+    "POJK",
+    "PBI",
+    "PERMA",
+    "SE",
+    "PERMEN",
+    "PERMENKUMHAM",
+    "PERMENKUM",
+})
+
+# Regional regulation types ALWAYS guarded as out-of-scope corpus_gap
+REGIONAL_OUT_OF_SCOPE_TYPES: frozenset[str] = frozenset({
+    "PERDA",
+    "PERDA_PROV",
+    "PERDA_KAB",
+    "PERDAIS",
+    "PERDASUS",
+    "QANUN",
+    "PERGUB",
+    "PERBUP",
+    "PERWALI",
+})
+
+_COMPOSITE_LOOKUP_TYPES: frozenset[str] = frozenset({
+    "PMK",
+    "POJK",
+    "PBI",
+    "PERMA",
+    "PERATURAN_MK",
+    "SE",
+})
+
+_SE_AGENCY_FRBR_MARKERS: dict[str, tuple[str, ...]] = {
+    "SEMA": ("/se-ma/", "/sema/"),
+    "SEOJK": ("/se-ojk/", "/seojk/"),
+    "SEBI": ("/se-bi/", "/sebi/"),
+    "SEMK": ("/se-mk/", "/semk/"),
+}
+
 _STOPWORDS: frozenset[str] = frozenset({
     "yang", "dan", "di", "ke", "dari", "untuk", "dengan", "pada", "adalah",
     "dalam", "atau", "tidak", "atas", "oleh", "sebagai", "bahwa", "ini", "itu",
@@ -375,14 +442,47 @@ _STOPWORDS: frozenset[str] = frozenset({
     "sehingga", "namun", "apabila", "jika", "maka",
 })
 
-_REG_TYPE_PATTERNS: tuple[tuple[str, str], ...] = (
-    ("PERPPU", r"peraturan\s+pemerintah\s+pengganti\s+undang[\-\s]?undang|perppu|perpu"),
-    ("UUDRT", r"undang[\-\s]?undang\s+darurat|uu\s+darurat|uu\s+drt\.?|uudrt"),
-    ("PENPRES", r"penetapan\s+presiden|penpres|pnps"),
-    ("TAP_MPR", r"ketetapan\s+mprs?|tap\s+mprs?|tap_mpr"),
-    ("PERPRES", r"peraturan\s+presiden|perpres"),
-    ("PP", r"peraturan\s+pemerintah|pp"),
-    ("UU", r"undang[\-\s]?undang|uu"),
+# Ordered instrument type specs: (canonical_code, regex_pattern, allows_qualifier)
+# Longest / most-specific patterns precede shorter ones so PERATURAN_MK stays distinct
+# from Kemenkeu PMK, PERMENKEU matches PMK before PERMEN, and PERMENKUMHAM precedes PERMENKUM/PERMEN.
+_REG_TYPE_SPECS: tuple[tuple[str, str, bool], ...] = (
+    # Constitutional / MPR / National core
+    ("TAP_MPR", r"ketetapan\s+majelis\s+permusyawaratan\s+rakyat(?:\s+sementara)?|ketetapan\s+mprs?|tap\.?\s+mprs?|tap_mpr", False),
+    ("PERPPU", r"peraturan\s+pemerintah\s+pengganti\s+undang[\-\s]?undang|perppu|perpu", False),
+    ("UUDRT", r"undang[\-\s]?undang\s+darurat|uu\s+darurat|uu\s+drt\.?|uudrt", False),
+    ("PENPRES", r"penetapan\s+presiden|penpres|pnps", False),
+    ("PERPRES", r"peraturan\s+presiden|perpres", False),
+    ("PP", r"peraturan\s+pemerintah|pp", False),
+    ("UU", r"undang[\-\s]?undang|uu", False),
+    # Constitutional Court Regulations — STRICTLY DISTINCT FROM Kemenkeu PMK!
+    ("PERATURAN_MK", r"peraturan\s+mahkamah\s+konstitusi|peraturan\s+mk|peraturan_mk|permk|pmk\s*\(\s*(?:mahkamah\s+konstitusi|mk)(?:\s+(?:ri|republik\s+indonesia))?\s*\)|pmk\s+(?:mahkamah\s+konstitusi|mk)", False),
+    # Supreme Court Regulations
+    ("PERMA", r"peraturan\s+mahkamah\s+agung|perma", False),
+    # Finance Minister Regulation (PMK) — MUST precede PERMEN!
+    ("PMK", r"peraturan\s+menteri\s+keuangan|permenkeu|pmk", False),
+    # Law / Human Rights Ministries — MUST precede PERMEN!
+    ("PERMENKUMHAM", r"peraturan\s+menteri\s+hukum\s+dan\s+hak\s+asasi\s+manusia|permenkumham", False),
+    ("PERMENKUM", r"peraturan\s+menteri\s+hukum|permenkum", False),
+    # Institutional / Financial sectoral regulators
+    ("POJK", r"peraturan\s+otoritas\s+jasa\s+keuangan|peraturan\s+ojk|pojk", False),
+    ("PBI", r"peraturan\s+bank\s+indonesia|peraturan\s+bi|pbi", False),
+    # General Ministerial Regulations (with optional ministry qualifier)
+    ("PERMEN", r"peraturan\s+menteri", True),
+    ("PERMEN", r"permen[a-z\-]+", False),
+    ("PERMEN", r"permen", True),
+    # Circulars (SE / SEMA / SEOJK / SEBI / SEMK)
+    ("SE", r"surat\s+edaran", True),
+    ("SE", r"se\.?(?:ma|ojk|bi|mk|men[a-z]*|dirjen[a-z]*)?", True),
+    # Regional Regulations (always guarded as out-of-scope corpus_gap)
+    ("PERDAIS", r"peraturan\s+daerah\s+istimewa|perdais", True),
+    ("PERDASUS", r"peraturan\s+daerah\s+khusus|perdasus", True),
+    ("PERDA_PROV", r"peraturan\s+daerah\s+provinsi|perda\s+provinsi|perda_prov", True),
+    ("PERDA_KAB", r"peraturan\s+daerah\s+(?:kabupaten|kota)|perda\s+(?:kabupaten|kota)|perda_kab", True),
+    ("PERDA", r"peraturan\s+daerah|perda", True),
+    ("QANUN", r"qanun", True),
+    ("PERGUB", r"peraturan\s+gubernur|pergub", True),
+    ("PERBUP", r"peraturan\s+bupati|perbup", True),
+    ("PERWALI", r"peraturan\s+wali\s*kota|perwali", True),
 )
 
 _REG_TYPE_NORMALIZE: dict[str, str] = {
@@ -411,6 +511,61 @@ _REG_TYPE_NORMALIZE: dict[str, str] = {
     "putusan_mk": "PUTUSAN_MK",
     "putusan mk": "PUTUSAN_MK",
     "mk": "PUTUSAN_MK",
+    # v2.0-id sectoral & court-rule aliases
+    "pmk": "PMK",
+    "permenkeu": "PMK",
+    "peraturan menteri keuangan": "PMK",
+    "peraturan_mk": "PERATURAN_MK",
+    "peraturan mk": "PERATURAN_MK",
+    "peraturan mahkamah konstitusi": "PERATURAN_MK",
+    "permk": "PERATURAN_MK",
+    "pmk (mahkamah konstitusi)": "PERATURAN_MK",
+    "pmk (mk)": "PERATURAN_MK",
+    "pmk mahkamah konstitusi": "PERATURAN_MK",
+    "pmk mk": "PERATURAN_MK",
+    "pojk": "POJK",
+    "peraturan ojk": "POJK",
+    "peraturan otoritas jasa keuangan": "POJK",
+    "pbi": "PBI",
+    "peraturan bi": "PBI",
+    "peraturan bank indonesia": "PBI",
+    "perma": "PERMA",
+    "peraturan ma": "PERMA",
+    "peraturan mahkamah agung": "PERMA",
+    "se": "SE",
+    "surat edaran": "SE",
+    "sema": "SE",
+    "seojk": "SE",
+    "sebi": "SE",
+    "semk": "SE",
+    "se ma": "SE",
+    "se ojk": "SE",
+    "se bi": "SE",
+    "se mk": "SE",
+    "permen": "PERMEN",
+    "peraturan menteri": "PERMEN",
+    "permenkumham": "PERMENKUMHAM",
+    "peraturan menteri hukum dan hak asasi manusia": "PERMENKUMHAM",
+    "permenkum": "PERMENKUM",
+    "peraturan menteri hukum": "PERMENKUM",
+    # Regional out-of-scope aliases
+    "perda": "PERDA",
+    "peraturan daerah": "PERDA",
+    "perda_prov": "PERDA_PROV",
+    "perda provinsi": "PERDA_PROV",
+    "perda_kab": "PERDA_KAB",
+    "perda kabupaten": "PERDA_KAB",
+    "perda kota": "PERDA_KAB",
+    "perdais": "PERDAIS",
+    "perdasus": "PERDASUS",
+    "qanun": "QANUN",
+    "pergub": "PERGUB",
+    "peraturan gubernur": "PERGUB",
+    "perbup": "PERBUP",
+    "peraturan bupati": "PERBUP",
+    "perwali": "PERWALI",
+    "peraturan walikota": "PERWALI",
+    "peraturan wali kota": "PERWALI",
 }
 
 _BOOLEAN_NOISE_RE = re.compile(r"(?:(?<=\s)|^)(?:OR|AND|NOT)(?=\s|$)")
@@ -783,7 +938,7 @@ def expand_legal_synonyms(query: str) -> tuple[str, list[str], dict[str, set[str
 
 @dataclass(frozen=True)
 class ParsedCitationQuery:
-    """Result of parsing a statutory or MK citation out of a query string."""
+    """Result of parsing a statutory, sectoral, court-rule, or MK citation out of a query string."""
 
     kind: str  # "statute" | "uud" | "perkara"
     regulation_type: str | None = None
@@ -796,28 +951,333 @@ class ParsedCitationQuery:
     uud_amendment_order: int | None = None
     topic_remainder: str = ""
     raw_match: str = ""
+    unit_code: str | None = None
+    composite_key: str | None = None
 
 
-def _build_statute_regex() -> re.Pattern[str]:
-    type_union = "|".join(f"(?P<t_{code}>{pat})" for code, pat in _REG_TYPE_PATTERNS)
-    # Supports:
-    # - "UU 27/2022", "PP 35/2021", "UU No. 27 Tahun 2022", "PP 52 tahun 1961",
-    # - "TAP MPR III/2000", "TAP MPR No. III/MPR/2000", "UU 13 2003"
-    return re.compile(
-        rf"(?<![a-z0-9])(?:{type_union})"
-        r"(?:\s+(?:nomor|no\.?))?\s+"
-        r"(?P<num>\d+[A-Za-z]?|[IVXLCDM]+)"
-        r"(?:\s*/\s*(?:MPRS?\s*/\s*)?|\s+(?:tahun|thn\.?)\s+|\s+)"
-        r"(?P<year>(?:19|20)\d{2})(?![0-9])",
-        re.IGNORECASE,
+def effective_regulation_type(row: dict[str, Any]) -> str:
+    """Return canonical regulation type, disambiguating live DB FRBR URI shapes.
+
+    Specifically keeps ``PERATURAN_MK`` (``/peraturan-mk/``) distinct from Kemenkeu
+    ``PMK`` (``/permenkeu/`` or ``/act/pmk/``) even when stored under shared DB codes.
+    """
+    raw = str(row.get("regulation_type_code") or row.get("regulation_type") or "").strip().upper()
+    frbr = str(row.get("frbr_uri") or "").strip().lower()
+    if "/peraturan-mk/" in frbr:
+        return "PERATURAN_MK"
+    if ("/permenkeu/" in frbr or "/act/pmk/" in frbr) and raw in ("PERMEN", "PMK", ""):
+        return "PMK"
+    return raw
+
+
+def _db_type_candidates(requested_type: str) -> tuple[str, ...]:
+    rtype = requested_type.upper()
+    if rtype == "PMK":
+        return ("PMK", "PERMEN")
+    if rtype == "PERATURAN_MK":
+        return ("PERATURAN_MK", "PMK")
+    return (rtype,)
+
+
+def _work_matches_reg_type(work: dict[str, Any], requested_type: str) -> bool:
+    frbr = str(work.get("frbr_uri") or "").lower()
+    wtype = str(work.get("regulation_type_code") or work.get("regulation_type") or "").strip().upper()
+    rtype = requested_type.upper()
+    is_mk_frbr = "/peraturan-mk/" in frbr
+    is_pmk_frbr = "/permenkeu/" in frbr or "/act/pmk/" in frbr
+    if rtype == "PERATURAN_MK":
+        return is_mk_frbr or (wtype == "PERATURAN_MK" and not is_pmk_frbr)
+    if rtype == "PMK":
+        if is_mk_frbr or wtype == "PERATURAN_MK":
+            return False
+        return is_pmk_frbr or wtype == "PMK"
+    if rtype == "PERMEN":
+        if is_mk_frbr or is_pmk_frbr:
+            return False
+        return wtype == "PERMEN"
+    return wtype == rtype
+
+
+def _composite_number_key(raw: str) -> str:
+    s = re.sub(r"[^a-z0-9]+", "", raw.strip().lower())
+    m = re.match(r"^0*(\d+)(.*)$", s)
+    if m:
+        return f"{int(m.group(1))}{m.group(2)}"
+    return s
+
+
+def _extract_leading_number(instrument_type: str, raw: str) -> str | None:
+    s = raw.strip()
+    if instrument_type.upper() == "PBI":
+        mp = re.match(
+            r"^0*(\d{1,3})\s*[/\-]\s*0*(\d{1,3})(?=$|\s*[/\-]\s*pbi\b|\s*/\s*\d{4}\b|-\d{4}\b)",
+            s,
+            re.IGNORECASE,
+        )
+        if mp:
+            return f"{int(mp.group(1))}/{int(mp.group(2))}"
+    m = re.match(r"^0*(\d+)([A-Za-z]?)(?=$|[/\-\s])", s)
+    if m:
+        return f"{int(m.group(1))}{m.group(2).upper()}"
+    return None
+
+
+def _extract_agency_unit_code(instrument_type: str, text: str | None) -> str | None:
+    if not text:
+        return None
+    rtype = instrument_type.upper()
+    if rtype == "PMK":
+        m = re.search(
+            r"(?:\d+\s*/\s*pmk\.(\d{1,3})\s*/\s*\d{4}|\d+-pmk-(\d{1,3})-\d{4})",
+            text,
+            re.IGNORECASE,
+        )
+    elif rtype == "POJK":
+        m = re.search(
+            r"(?:\d+\s*/\s*pojk\.(\d{1,3})\s*/\s*\d{4}|\d+-pojk-(\d{1,3})-\d{4})",
+            text,
+            re.IGNORECASE,
+        )
+    else:
+        return None
+    if not m:
+        return None
+    unit = m.group(1) or m.group(2)
+    return str(int(unit)) if unit else None
+
+
+def _extract_composite_token(instrument_type: str, text: str | None) -> str | None:
+    if not text:
+        return None
+    rtype = instrument_type.upper()
+    if rtype == "PMK":
+        m = re.search(
+            r"(\d{1,4}[A-Za-z]?(?:\s*/\s*pmk(?:\.\d{1,3})?\s*/\s*(?:tahun\s+)?\d{4}|-pmk-\d{1,3}-\d{4}))",
+            text,
+            re.IGNORECASE,
+        )
+    elif rtype == "POJK":
+        m = re.search(
+            r"(\d{1,4}[A-Za-z]?(?:\s*/\s*pojk(?:\.\d{1,3})?\s*/\s*(?:tahun\s+)?\d{4}|-pojk-\d{1,3}-\d{4}))",
+            text,
+            re.IGNORECASE,
+        )
+    elif rtype == "PBI":
+        m = re.search(
+            r"(\d{1,3}\s*[/\-]\s*\d{1,3}\s*[/\-]\s*pbi\s*[/\-]\s*(?:tahun\s+)?\d{4}|\d{1,4}[A-Za-z]?\s*[/\-]\s*pbi\s*[/\-]\s*(?:tahun\s+)?\d{4})",
+            text,
+            re.IGNORECASE,
+        )
+    elif rtype == "SE":
+        m = re.search(
+            r"(\d{1,4}[A-Za-z]?(?:-?seojk-?\d{1,3}-?\d{4}|-sema-\d{4}|\s*/\s*[A-Z][A-Z0-9.]{0,11}\s*/\s*(?:tahun\s+)?\d{4}))",
+            text,
+            re.IGNORECASE,
+        )
+    else:
+        return None
+    if not m:
+        return None
+    return _composite_number_key(m.group(1).replace("tahun", ""))
+
+
+def _unit_code_compatible(work: dict[str, Any], rtype: str, raw_unit: str | None) -> bool:
+    if not raw_unit or rtype not in {"PMK", "POJK"}:
+        return True
+    row_unit = _extract_agency_unit_code(rtype, str(work.get("number") or "")) or _extract_agency_unit_code(
+        rtype, str(work.get("frbr_uri") or "")
     )
+    return row_unit is None or row_unit == raw_unit
 
 
-_STATUTE_CITATION_RE = _build_statute_regex()
+def _work_matches_composite_key(work: dict[str, Any], target_key: str) -> bool:
+    num = str(work.get("number") or "")
+    if num and _composite_number_key(num) == target_key:
+        return True
+    frbr = str(work.get("frbr_uri") or "")
+    if frbr:
+        tail = frbr.rsplit("/", 1)[-1]
+        if tail and _composite_number_key(tail) == target_key:
+            return True
+    return False
+
+
+def _extract_se_agency(prefix_text: str) -> str | None:
+    p = prefix_text.lower()
+    if re.search(r"\bmahkamah\s+agung\b|\bsema\b|\bse\.?\s*ma\b", p):
+        return "SEMA"
+    if re.search(r"\botoritas\s+jasa\s+keuangan\b|\bseojk\b|\bse\.?\s*ojk\b", p):
+        return "SEOJK"
+    if re.search(r"\bbank\s+indonesia\b|\bsebi\b|\bse\.?\s*bi\b", p):
+        return "SEBI"
+    if re.search(r"\bmahkamah\s+konstitusi\b|\bsemk\b|\bse\.?\s*mk\b", p):
+        return "SEMK"
+    if re.search(r"\b(?:menteri\s+keuangan|kemenkeu)\b|\bsemenkeu\b", p):
+        return "SEMENKEU"
+    if re.search(r"\b(?:menteri\s+ketenagakerjaan|kemnaker|menaker)\b|\bsemenaker\b", p):
+        return "SEMENAKER"
+    if re.search(r"\bdirektur\s+jenderal\b|\bdirjen\b|\bsedirjen\b", p):
+        return "SEDIRJEN"
+    if re.search(r"\bmenteri\b|\bsemen\b", p):
+        return "SEMEN"
+    return None
+
+
+def _canonicalize_statute_number(reg_type: str, num_raw: str) -> str:
+    n = num_raw.strip().upper()
+    if "/" in n:
+        return "/".join(str(int(p)) if p.isdigit() else p for p in n.split("/"))
+    m = re.fullmatch(r"0*(\d+)([A-Z]?)", n)
+    if m:
+        return f"{int(m.group(1))}{m.group(2)}"
+    return n
+
+
+_NUMBER_YEAR_TAIL = (
+    r"(?:"
+    r"(?:(?:nomor|no\.?)\s+)?"
+    r"(?P<num_pbi>\d{1,3}/\d{1,3})\s*/\s*PBI\s*/\s*(?:tahun\s+)?(?P<year_pbi>(?:19|20)\d{2})"
+    r"|"
+    r"(?:(?:nomor|no\.?)\s+)?"
+    r"(?P<num_bi_se>\d{1,3}/\d{1,3})\s*/\s*(?P<mid_bi_se>[A-Z][A-Z0-9.]{0,11})\s*/\s*(?:tahun\s+)?(?P<year_bi_se>(?:19|20)\d{2})"
+    r"|"
+    r"(?:(?:nomor|no\.?)\s+)?"
+    r"(?P<num_mid>(?:\d{1,4}[A-Za-z]?|[IVXLCDM]{1,7}))\s*/\s*"
+    r"(?P<mid_code>MPRS?|PNPS|PMK(?:\.\d+)?|POJK(?:\.\d+)?|SE(?:\.[A-Z0-9]+)?|PERMEN[A-Z0-9.]*|KPU|RI|[A-Z]{2,12}(?:\.\d+)?)\s*/\s*"
+    r"(?:tahun\s+)?(?P<year_mid>(?:19|20)\d{2})"
+    r"|"
+    r"(?:(?:nomor|no\.?)\s+)?"
+    r"(?P<num_slug>\d{1,4}[A-Za-z]?)-(?:pmk|pojk)-\d{1,3}-(?P<year_slug>(?:19|20)\d{2})"
+    r"|"
+    r"(?:(?:nomor|no\.?)\s+)?"
+    r"(?P<num_seojk_slug>\d{1,4}[A-Za-z]?)-?seojk-?(?P<unit_seojk_slug>\d{1,3})-?(?P<year_seojk_slug>(?:19|20)\d{2})"
+    r"|"
+    r"(?:(?:nomor|no\.?)\s+)?"
+    r"(?P<num_sema_slug>\d{1,4}[A-Za-z]?)-sema-(?P<year_sema_slug>(?:19|20)\d{2})"
+    r"|"
+    r"(?:(?:nomor|no\.?)\s+)?"
+    r"(?P<num_pbi_sl>\d{1,3}/\d{1,3})\s*/\s*(?P<year_pbi_sl>(?:19|20)\d{2})"
+    r"|"
+    r"(?:(?:nomor|no\.?)\s+)?"
+    r"(?P<num_th>(?:\d{1,4}[A-Za-z]?|[IVXLCDM]{1,7}))\s+(?:tahun|thn\.?)\s+(?P<year_th>(?:19|20)\d{2})"
+    r"|"
+    r"(?:(?:nomor|no\.?)\s+)?"
+    r"(?P<num_sl>(?:\d{1,4}[A-Za-z]?|[IVXLCDM]{1,7}))\s*/\s*(?P<year_sl>(?:19|20)\d{2})"
+    r"|"
+    r"(?:(?:nomor|no\.?)\s+)?(?P<num_sp>\d{1,4}[A-Za-z]?)\s+(?P<year_sp>(?:19|20)\d{2})"
+    r")"
+)
+
+_COMPILED_STATUTE_PATTERNS: list[tuple[re.Pattern[str], str]] = []
+for _code, _pat, _allows_qual in _REG_TYPE_SPECS:
+    if _allows_qual:
+        _qual = (
+            r"(?:\s+(?!(?:nomor|no\.?|tahun|thn\.?|tentang|pasal|ayat|huruf|angka|"
+            r"uu|pp|perpres|perppu|undang|pemerintah|presiden)\b)[A-Za-z][A-Za-z.\-/]*){0,6}"
+        )
+    else:
+        _qual = r"(?:\s+(?:ri|republik\s+indonesia))?"
+    _COMPILED_STATUTE_PATTERNS.append((
+        re.compile(
+            rf"(?<![a-z0-9])(?:{_pat}){_qual}\s+{_NUMBER_YEAR_TAIL}(?![0-9a-z])",
+            re.IGNORECASE,
+        ),
+        _code,
+    ))
+
+# Bare / composite-slug sectoral citations without leading type keyword
+_BARE_SECTORAL_PATTERNS: tuple[tuple[re.Pattern[str], str, str], ...] = (
+    (
+        re.compile(
+            r"(?<![a-z0-9])(?P<num>\d{1,4}[A-Za-z]?)-pmk-\d{1,3}-(?P<year>(?:19|20)\d{2})(?![0-9a-z])",
+            re.IGNORECASE,
+        ),
+        "PMK",
+        "plain",
+    ),
+    (
+        re.compile(
+            r"(?<![a-z0-9])(?P<num>\d{1,4}[A-Za-z]?)\s*/\s*PMK(?:\.\d{1,3})?\s*/\s*(?:tahun\s+)?(?P<year>(?:19|20)\d{2})(?![0-9a-z])",
+            re.IGNORECASE,
+        ),
+        "PMK",
+        "plain",
+    ),
+    (
+        re.compile(
+            r"(?<![a-z0-9])(?P<num>\d{1,4}[A-Za-z]?)-pojk-\d{1,3}-(?P<year>(?:19|20)\d{2})(?![0-9a-z])",
+            re.IGNORECASE,
+        ),
+        "POJK",
+        "plain",
+    ),
+    (
+        re.compile(
+            r"(?<![a-z0-9])(?P<num>\d{1,4}[A-Za-z]?)\s*/\s*POJK(?:\.\d{1,3})?\s*/\s*(?:tahun\s+)?(?P<year>(?:19|20)\d{2})(?![0-9a-z])",
+            re.IGNORECASE,
+        ),
+        "POJK",
+        "plain",
+    ),
+    (
+        re.compile(
+            r"(?<![a-z0-9])(?P<num>\d{1,3}/\d{1,3}|\d{1,4}[A-Za-z]?)\s*/\s*PBI\s*/\s*(?:tahun\s+)?(?P<year>(?:19|20)\d{2})(?![0-9a-z])",
+            re.IGNORECASE,
+        ),
+        "PBI",
+        "plain",
+    ),
+    (
+        re.compile(
+            r"(?<![a-z0-9])(?P<num>\d{1,4}[A-Za-z]?)-?seojk-?(?P<unit>\d{1,3})-?(?P<year>(?:19|20)\d{2})(?![0-9a-z])",
+            re.IGNORECASE,
+        ),
+        "SE",
+        "seojk_slug",
+    ),
+    (
+        re.compile(
+            r"(?<![a-z0-9])(?P<num>\d{1,4}[A-Za-z]?)-sema-(?P<year>(?:19|20)\d{2})(?![0-9a-z])",
+            re.IGNORECASE,
+        ),
+        "SE",
+        "sema_slug",
+    ),
+    (
+        re.compile(
+            r"(?<![a-z0-9])(?P<num>\d{1,4}[A-Za-z]?)\s*/\s*(?P<mid>SE(?:OJK|MA|BI|MK)(?:\.\d{1,3})?)\s*/\s*(?:tahun\s+)?(?P<year>(?:19|20)\d{2})(?![0-9a-z])",
+            re.IGNORECASE,
+        ),
+        "SE",
+        "se_mid",
+    ),
+    (
+        re.compile(
+            r"(?<![a-z0-9])SE-(?P<num>\d{1,4}[A-Za-z]?)\s*/\s*(?P<mid>[A-Z][A-Z0-9.]{0,11})\s*/\s*(?:tahun\s+)?(?P<year>(?:19|20)\d{2})(?![0-9a-z])",
+            re.IGNORECASE,
+        ),
+        "SE",
+        "se_mid",
+    ),
+)
+
+_MK_PAREN_SUFFIX_RE = re.compile(
+    r"^\s*\(\s*(?:mahkamah\s+konstitusi|mk)(?:\s+(?:ri|republik\s+indonesia))?\s*\)",
+    re.IGNORECASE,
+)
+
+_OOS_GUARD_RE = re.compile(
+    r"\b(?:peraturan\s+menteri(?:\s+[a-z][a-z\s-]{0,40})?|permen[a-z]*|pmk|"
+    r"peraturan\s+daerah|perda|pergub|perbup|perwali|pojk|pbi|"
+    r"peraturan\s+mahkamah\s+(?:konstitusi|agung)|peraturan\s+mk|perma|"
+    r"surat\s+edaran|seojk|sema|sebi)\b"
+    r"[\s.,]*(?:nomor|no\.?)?\s*\d+[a-z0-9/.\-]*\s*(?:tahun|/)\s*(?:19|20)\d{2}\b",
+    re.IGNORECASE,
+)
 
 
 def parse_citation_query(query: str) -> ParsedCitationQuery | None:
-    """Parse an Indonesian statutory citation, UUD 1945 ref, or MK perkara number.
+    """Parse an Indonesian statutory, sectoral, court-rule, UUD 1945, or MK perkara citation.
 
     Also extracts any leading/trailing ``Pasal N [ayat (M)]`` and any remaining
     topical text for hybrid ``<citation> + <topic>`` auto-scoping.
@@ -852,8 +1312,7 @@ def parse_citation_query(query: str) -> ParsedCitationQuery | None:
     # Check optional Pasal / ayat prefix or suffix
     pasal_val: str | None = None
     ayat_val: str | None = None
-    working = norm
-    pasal_m = _PASAL_PREFIX_RE.search(working)
+    pasal_m = _PASAL_PREFIX_RE.search(norm)
     if pasal_m:
         pasal_val = pasal_m.group(1).upper()
         ayat_val = pasal_m.group(2)
@@ -878,21 +1337,93 @@ def parse_citation_query(query: str) -> ParsedCitationQuery | None:
             raw_match=um.group(0).strip(),
         )
 
-    # 3. Statutory citation (UU/PP/Perpres/Perppu/UUDRT/Penpres/TAP MPR)
-    sm = _STATUTE_CITATION_RE.search(norm)
-    if sm:
-        reg_type: str | None = None
-        for code, _ in _REG_TYPE_PATTERNS:
-            if sm.group(f"t_{code}"):
-                reg_type = code
-                break
-        num_raw = sm.group("num").strip()
-        num_clean = str(int(num_raw)) if num_raw.isdigit() else num_raw.upper()
-        year_val = int(sm.group("year"))
-        remainder = (norm[: sm.start()] + " " + norm[sm.end() :]).strip()
+    # 3a. Formal statute / sectoral / court-rule / regional citation
+    for pat, code in _COMPILED_STATUTE_PATTERNS:
+        sm = pat.search(norm)
+        if not sm:
+            continue
+        if sm.group("num_bi_se") and code != "SE":
+            continue
+        if sm.group("num_pbi") and code != "PBI":
+            continue
+        if sm.group("num_pbi_sl") and code != "PBI":
+            continue
+        if (sm.group("num_seojk_slug") or sm.group("num_sema_slug")) and code != "SE":
+            continue
+        if sm.group("num_slug") and code not in ("PMK", "POJK"):
+            continue
+        # Only allow space-separated "<type> <num> <year>" for classic national core types
+        if sm.group("num_sp") and code not in NATIONAL_REGULATION_TYPES:
+            continue
+        # Reject PMK/POJK mid-code mismatch (e.g. "POJK 1/PMK.03/2023")
+        mid_code = sm.group("mid_code")
+        if mid_code and code == "PMK" and "POJK" in mid_code.upper():
+            continue
+        if mid_code and code == "POJK" and "PMK" in mid_code.upper():
+            continue
+
+        num_raw = (
+            sm.group("num_pbi")
+            or sm.group("num_bi_se")
+            or sm.group("num_mid")
+            or sm.group("num_slug")
+            or sm.group("num_seojk_slug")
+            or sm.group("num_sema_slug")
+            or sm.group("num_pbi_sl")
+            or sm.group("num_th")
+            or sm.group("num_sl")
+            or sm.group("num_sp")
+        )
+        year_raw = (
+            sm.group("year_pbi")
+            or sm.group("year_bi_se")
+            or sm.group("year_mid")
+            or sm.group("year_slug")
+            or sm.group("year_seojk_slug")
+            or sm.group("year_sema_slug")
+            or sm.group("year_pbi_sl")
+            or sm.group("year_th")
+            or sm.group("year_sl")
+            or sm.group("year_sp")
+        )
+        year_val = int(year_raw)
+        lead_num = _canonicalize_statute_number(code, num_raw)
+        span_start, span_end = sm.start(), sm.end()
+        reg_type = code
+
+        if code == "SE":
+            if sm.group("num_bi_se"):
+                num_clean = f"{lead_num}/{sm.group('mid_bi_se').upper()}/{year_val}"
+            elif mid_code:
+                num_clean = f"{lead_num}/{mid_code.upper()}/{year_val}"
+            elif sm.group("num_seojk_slug"):
+                num_clean = f"{lead_num}/SEOJK.{sm.group('unit_seojk_slug')}/{year_val}"
+            elif sm.group("num_sema_slug"):
+                num_clean = f"{lead_num}/SEMA/{year_val}"
+            else:
+                num_group = (
+                    "num_th"
+                    if sm.group("num_th")
+                    else ("num_sl" if sm.group("num_sl") else "num_sp")
+                )
+                prefix_text = norm[sm.start() : sm.start(num_group)]
+                agency = _extract_se_agency(prefix_text)
+                num_clean = f"{lead_num}/{agency}/{year_val}" if agency else lead_num
+        else:
+            num_clean = lead_num
+            if code == "PMK":
+                mk_paren = _MK_PAREN_SUFFIX_RE.match(norm[span_end:])
+                if mk_paren:
+                    # Reject contradictory Kemenkeu unit code with MK parenthetical
+                    if re.search(r"pmk\.\d|-pmk-", sm.group(0), re.IGNORECASE):
+                        return None
+                    reg_type = "PERATURAN_MK"
+                    span_end += mk_paren.end()
+
+        raw_match = norm[span_start:span_end].strip()
+        remainder = (norm[:span_start] + " " + norm[span_end:]).strip()
         if pasal_m:
             remainder = _PASAL_PREFIX_RE.sub(" ", remainder)
-        # Drop filler words like "tentang" left behind if nothing substantive remains
         remainder_cleaned = re.sub(
             r"^\s*(?:tentang|jo\.?|juncto|sebagaimana)\b", "", remainder, flags=re.IGNORECASE
         ).strip(" ,;:-")
@@ -905,7 +1436,46 @@ def parse_citation_query(query: str) -> ParsedCitationQuery | None:
             pasal=pasal_val,
             ayat=ayat_val,
             topic_remainder=remainder_cleaned,
-            raw_match=sm.group(0).strip(),
+            raw_match=raw_match,
+            unit_code=_extract_agency_unit_code(reg_type, raw_match),
+            composite_key=_extract_composite_token(reg_type, raw_match),
+        )
+
+    # 3b. Bare / composite-slug sectoral citations (e.g. 214-pmk-04-2008, 168/PMK.03/2023,
+    #     63-pojk-05-2016, 22/23/PBI/2020, 11/SEOJK.03/2017, 11seojk032017, 3/SEMA/2023)
+    for bpat, bcode, bmode in _BARE_SECTORAL_PATTERNS:
+        bm = bpat.search(norm)
+        if not bm:
+            continue
+        year_val = int(bm.group("year"))
+        lead_num = _canonicalize_statute_number(bcode, bm.group("num"))
+        if bmode == "seojk_slug":
+            num_clean = f"{lead_num}/SEOJK.{bm.group('unit')}/{year_val}"
+        elif bmode == "sema_slug":
+            num_clean = f"{lead_num}/SEMA/{year_val}"
+        elif bmode == "se_mid":
+            num_clean = f"{lead_num}/{bm.group('mid').upper()}/{year_val}"
+        else:
+            num_clean = lead_num
+        raw_match = bm.group(0).strip()
+        remainder = (norm[: bm.start()] + " " + norm[bm.end() :]).strip()
+        if pasal_m:
+            remainder = _PASAL_PREFIX_RE.sub(" ", remainder)
+        remainder_cleaned = re.sub(
+            r"^\s*(?:tentang|jo\.?|juncto|sebagaimana)\b", "", remainder, flags=re.IGNORECASE
+        ).strip(" ,;:-")
+        remainder_cleaned = re.sub(r"\s+", " ", remainder_cleaned).strip()
+        return ParsedCitationQuery(
+            kind="statute",
+            regulation_type=bcode,
+            number=num_clean,
+            year=year_val,
+            pasal=pasal_val,
+            ayat=ayat_val,
+            topic_remainder=remainder_cleaned,
+            raw_match=raw_match,
+            unit_code=_extract_agency_unit_code(bcode, raw_match),
+            composite_key=_extract_composite_token(bcode, raw_match),
         )
 
     return None
@@ -994,6 +1564,7 @@ class SearchHit:
     match_source: str = "fts"  # "citation" | "alias" | "auto_scoped" | "within_law" | "fts"
     has_consolidation: bool = False
     body_suppressed: bool = False
+    canonical_citation: str = ""
 
 
 @dataclass
@@ -1009,6 +1580,10 @@ class SearchResultBundle:
     low_confidence: bool = False
     weak_candidates: list[SearchHit] = field(default_factory=list)
     phrase_matched: bool | None = None
+    unmatched_terms: list[str] = field(default_factory=list)
+    corpus_zero_hit_terms: list[str] = field(default_factory=list)
+    top_match_coverage: float | None = None
+    coverage_warning: str | None = None
 
 
 @runtime_checkable
@@ -1040,11 +1615,87 @@ class SearchBackend(Protocol):
 # SQLite FTS5 SearchBackend Implementation
 # ---------------------------------------------------------------------------
 
+_SLUG_UNIT_NUM_RE = re.compile(
+    r"^\+?0*(\d+[A-Za-z]?)-(pmk|pojk|pjok|seojk)-(\d+)(?:-(\d{4}))?$",
+    re.IGNORECASE,
+)
+_SLUG_PBI_NUM_RE = re.compile(
+    r"^\+?0*(\d+)-0*(\d+)-pbi-(\d{4})$",
+    re.IGNORECASE,
+)
+_SLUG_PBI_SINGLE_RE = re.compile(
+    r"^\+?0*(\d+)-pbi-(\d{4})$",
+    re.IGNORECASE,
+)
+
+_CANONICAL_REG_LABELS: dict[str, str] = {
+    "UU": "UU",
+    "PP": "PP",
+    "PERPRES": "Perpres",
+    "PERPPU": "Perppu",
+    "UUDRT": "UU Darurat",
+    "PENPRES": "Penpres",
+    "TAP_MPR": "TAP MPR",
+    "PMK": "PMK",
+    "POJK": "POJK",
+    "PBI": "PBI",
+    "SEOJK": "SEOJK",
+    "SEBI": "SEBI",
+    "SEMA": "SEMA",
+    "SE": "SE",
+    "PERMA": "Perma",
+    "PERATURAN_MK": "Peraturan MK",
+    "PERMEN": "Permen",
+    "PERMENKUM": "Permenkum",
+    "PERMENKUMHAM": "Permenkumham",
+}
+
+
+def _clean_slug_number(reg: str, number: str | None, year: int | None) -> str | None:
+    """Normalize raw hyphenated slug-encoded sectoral numbers into slash form.
+
+    Examples:
+        - ``168-pmk-03-2023`` -> ``168/PMK.03/2023``
+        - ``11-pojk-03-2020`` / ``11-pjok-03-2020`` -> ``11/POJK.03/2020``
+        - ``11-33-pbi-2009`` / ``+11-29-pbi-2009`` -> ``11/33/PBI/2009`` / ``11/29/PBI/2009``
+    Normal statute numbers (e.g. ``"13"``) are returned unchanged.
+    """
+    if number is None:
+        return None
+    s = str(number).strip()
+    if not s:
+        return None
+    m_pbi = _SLUG_PBI_NUM_RE.fullmatch(s)
+    if m_pbi:
+        return f"{m_pbi.group(1)}/{m_pbi.group(2)}/PBI/{m_pbi.group(3)}"
+    m_pbi_s = _SLUG_PBI_SINGLE_RE.fullmatch(s)
+    if m_pbi_s:
+        return f"{m_pbi_s.group(1)}/PBI/{m_pbi_s.group(2)}"
+    m_unit = _SLUG_UNIT_NUM_RE.fullmatch(s)
+    if m_unit:
+        lead = m_unit.group(1).upper()
+        code = m_unit.group(2).upper()
+        if code == "PJOK":
+            code = "POJK"
+        unit = m_unit.group(3)
+        yr = m_unit.group(4) or (str(year) if year is not None else "")
+        if yr:
+            return f"{lead}/{code}.{unit}/{yr}"
+        return f"{lead}/{code}.{unit}"
+    return s
+
+
 def format_work_citation(row: dict[str, Any]) -> str:
     """Format canonical short Indonesian citation for a work row."""
-    reg = str(row.get("regulation_type_code") or row.get("regulation_type") or "").upper()
+    reg = effective_regulation_type(row)
     num = row.get("number")
     year = row.get("year")
+    year_int: int | None = None
+    if year is not None:
+        try:
+            year_int = int(year)
+        except (TypeError, ValueError):
+            year_int = None
     if reg == "UUD":
         order = row.get("uud_amendment_order")
         if order:
@@ -1056,10 +1707,64 @@ def format_work_citation(row: dict[str, Any]) -> str:
         if pk:
             return f"Putusan MK {pk}"
         return str(row.get("title") or f"Putusan MK {row.get('id')}")
+    if reg == "PUTUSAN_MA":
+        pk = row.get("perkara_number") or num
+        if pk:
+            return f"Putusan MA {pk}"
+        return str(row.get("title") or f"Putusan MA {row.get('id')}")
     if reg == "TAP_MPR" and num and year:
         return f"TAP MPR {num}/{year}"
     if reg and num and year:
-        return f"{reg} {num}/{year}"
+        num_s = _clean_slug_number(reg, str(num), year_int) or str(num).strip()
+        if num_s.endswith(f"/{year}") or re.search(rf"[^0-9]{year}$", num_s):
+            return f"{reg} {num_s}"
+        return f"{reg} {num_s}/{year}"
+    return str(row.get("title") or f"Work {row.get('id')}")
+
+
+def format_canonical_work_citation(row: dict[str, Any]) -> str:
+    """Format formal Indonesian citation (e.g. ``UU No. 13 Tahun 2003``)."""
+    reg = effective_regulation_type(row)
+    num = row.get("number")
+    year = row.get("year")
+    year_int: int | None = None
+    if year is not None:
+        try:
+            year_int = int(year)
+        except (TypeError, ValueError):
+            year_int = None
+    if reg == "UUD":
+        return "UUD NRI Tahun 1945"
+    if reg == "PUTUSAN_MK":
+        pk = row.get("perkara_number") or num
+        if pk:
+            return f"Putusan MK No. {str(pk).strip()}"
+        return str(row.get("title") or f"Putusan MK {row.get('id')}")
+    if reg == "PUTUSAN_MA":
+        pk = row.get("perkara_number") or num
+        if pk:
+            return f"Putusan MA No. {str(pk).strip()}"
+        return str(row.get("title") or f"Putusan MA {row.get('id')}")
+    cleaned_num = _clean_slug_number(reg, str(num) if num is not None else None, year_int)
+    if reg == "TAP_MPR" and cleaned_num and year:
+        return f"TAP MPR No. {cleaned_num} Tahun {year}"
+    if reg and cleaned_num:
+        if reg in ("PMK", "POJK", "PBI", "SEOJK", "SEBI", "SE") and "/" in cleaned_num and (
+            (year and (cleaned_num.endswith(f"/{year}") or re.search(rf"/{year}$", cleaned_num)))
+            or re.search(r"/(?:19|20)\d{2}$", cleaned_num)
+        ):
+            label = _CANONICAL_REG_LABELS.get(reg, reg)
+            if reg == "SE":
+                if "/SEOJK" in cleaned_num.upper():
+                    label = "SEOJK"
+                elif "/SEBI" in cleaned_num.upper():
+                    label = "SEBI"
+                elif "/SEMA" in cleaned_num.upper():
+                    label = "SEMA"
+            return f"{label} No. {cleaned_num}"
+        if year:
+            label = _CANONICAL_REG_LABELS.get(reg, reg)
+            return f"{label} No. {cleaned_num} Tahun {year}"
     return str(row.get("title") or f"Work {row.get('id')}")
 
 
@@ -1096,6 +1801,7 @@ class SqliteFts5SearchBackend:
         self._node_label_col = "label" if "label" in self._node_cols else "heading"
         self._node_order_col = "order_index" if "order_index" in self._node_cols else "sort_order"
         self._consolidated_work_ids = self._load_consolidated_work_ids()
+        self._present_reg_types: frozenset[str] = self._load_present_reg_types()
 
     def _get_conn(self) -> sqlite3.Connection:
         conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
@@ -1133,6 +1839,34 @@ class SqliteFts5SearchBackend:
         ).fetchall()
         return {int(r["work_id"]) for r in rows}
 
+    def _load_present_reg_types(self) -> frozenset[str]:
+        if "works" not in self._tables:
+            return frozenset()
+        reg_col = "regulation_type_code" if "regulation_type_code" in self._work_cols else "regulation_type"
+        if reg_col not in self._work_cols:
+            return frozenset()
+        present: set[str] = set()
+        if "frbr_uri" in self._work_cols:
+            rows = self._conn.execute(
+                f"SELECT DISTINCT UPPER(TRIM(COALESCE({reg_col}, ''))) AS rt, "
+                "LOWER(COALESCE(frbr_uri, '')) AS frbr FROM works"
+            ).fetchall()
+            for r in rows:
+                eff = effective_regulation_type(
+                    {"regulation_type_code": r["rt"], "frbr_uri": r["frbr"]}
+                )
+                if eff:
+                    present.add(eff)
+        else:
+            rows = self._conn.execute(
+                f"SELECT DISTINCT UPPER(TRIM(COALESCE({reg_col}, ''))) AS rt FROM works"
+            ).fetchall()
+            for r in rows:
+                rt = str(r["rt"] or "").strip().upper()
+                if rt:
+                    present.add(rt)
+        return frozenset(present)
+
     def close(self) -> None:
         with self._conn_lock:
             conns = list(self._conns)
@@ -1156,8 +1890,7 @@ class SqliteFts5SearchBackend:
         return str(raw).strip().lower()
 
     def _work_reg_type(self, row: dict[str, Any]) -> str:
-        raw = row.get("regulation_type_code") or row.get("regulation_type") or ""
-        return str(raw).strip().upper()
+        return effective_regulation_type(row)
 
     def _work_status_certain(self, row: dict[str, Any]) -> bool:
         val = row.get("status_certain")
@@ -1277,19 +2010,116 @@ class SqliteFts5SearchBackend:
             return works
 
         if parsed.kind == "statute" and parsed.regulation_type and parsed.number and parsed.year:
+            rtype = parsed.regulation_type.upper()
+            if rtype in REGIONAL_OUT_OF_SCOPE_TYPES:
+                return []
+            type_candidates = _db_type_candidates(rtype)
+            type_ph = ",".join("?" for _ in type_candidates)
             num_upper = parsed.number.upper()
             num_stripped = str(int(num_upper)) if num_upper.isdigit() else num_upper
             rows = self._conn.execute(
                 f"""
                 SELECT * FROM works
-                WHERE UPPER({reg_col}) = ?
+                WHERE UPPER({reg_col}) IN ({type_ph})
                   AND year = ?
                   AND (UPPER(TRIM(number)) = ? OR UPPER(TRIM(number)) = ? OR LTRIM(TRIM(number), '0') = ?)
                 ORDER BY {self._work_pk} ASC
                 """,
-                (parsed.regulation_type, parsed.year, num_upper, num_stripped, num_stripped),
+                (*type_candidates, parsed.year, num_upper, num_stripped, num_stripped),
             ).fetchall()
-            return [self._row_to_dict(r) for r in rows]
+            exact_matches = [
+                w
+                for w in (self._row_to_dict(r) for r in rows)
+                if _work_matches_reg_type(w, rtype)
+                and _unit_code_compatible(w, rtype, parsed.unit_code)
+            ]
+            if exact_matches:
+                if len(exact_matches) > 1 and parsed.composite_key:
+                    comp_narrow = [
+                        w
+                        for w in exact_matches
+                        if _work_matches_composite_key(w, parsed.composite_key)
+                    ]
+                    if comp_narrow:
+                        return comp_narrow
+                if len(exact_matches) > 1:
+                    type_narrow = [
+                        w
+                        for w in exact_matches
+                        if str(w.get("regulation_type_code") or w.get("regulation_type") or "").strip().upper() == rtype
+                    ]
+                    if len(type_narrow) == 1:
+                        return type_narrow
+                return exact_matches
+
+            # Unambiguous composite-number / DB-format resolution for sectoral & court-rule types
+            if rtype in _COMPOSITE_LOOKUP_TYPES:
+                cand_rows = self._conn.execute(
+                    f"""
+                    SELECT * FROM works
+                    WHERE UPPER({reg_col}) IN ({type_ph})
+                      AND year = ?
+                    ORDER BY {self._work_pk} ASC
+                    """,
+                    (*type_candidates, parsed.year),
+                ).fetchall()
+                cands = [
+                    w
+                    for w in (self._row_to_dict(r) for r in cand_rows)
+                    if _work_matches_reg_type(w, rtype)
+                ]
+                if cands:
+                    comp_targets: list[str] = []
+                    if rtype == "SE" and "/" in parsed.number:
+                        comp_targets.append(_composite_number_key(parsed.number))
+                    if parsed.composite_key and parsed.composite_key not in comp_targets:
+                        comp_targets.append(parsed.composite_key)
+                    for ckey in comp_targets:
+                        comp_matches = [
+                            w for w in cands if _work_matches_composite_key(w, ckey)
+                        ]
+                        if comp_matches:
+                            return comp_matches
+
+                    # Agency-qualified SE stored with bare number + agency FRBR URI
+                    if rtype == "SE":
+                        se_m = re.fullmatch(
+                            r"(\d{1,4}[A-Za-z]?)/(SEMA|SEOJK|SEBI|SEMK)/(\d{4})",
+                            num_upper,
+                        )
+                        if se_m and int(se_m.group(3)) == parsed.year:
+                            lead_m = re.match(r"\d+", se_m.group(1))
+                            se_lead = (
+                                str(int(lead_m.group(0))) + re.sub(r"^\d+", "", se_m.group(1))
+                                if lead_m
+                                else se_m.group(1)
+                            )
+                            markers = _SE_AGENCY_FRBR_MARKERS.get(se_m.group(2), ())
+                            agency_matches = [
+                                w
+                                for w in cands
+                                if any(mk in str(w.get("frbr_uri") or "").lower() for mk in markers)
+                                and _extract_leading_number("SE", str(w.get("number") or "")) == se_lead
+                            ]
+                            if agency_matches:
+                                return agency_matches
+                        return []
+
+                    # Single-match leading-number fallback ONLY when unambiguous and no unit code given
+                    if rtype in {"PMK", "POJK", "PBI", "PERMA", "PERATURAN_MK"}:
+                        if parsed.unit_code is not None:
+                            return []
+                        target_lead = _extract_leading_number(rtype, parsed.number)
+                        if target_lead:
+                            lead_matches = [
+                                w
+                                for w in cands
+                                if _extract_leading_number(rtype, str(w.get("number") or "")) == target_lead
+                            ]
+                            if len(lead_matches) == 1:
+                                return lead_matches
+                            return []
+            return []
 
         return []
 
@@ -1896,6 +2726,7 @@ class SqliteFts5SearchBackend:
                     tokens_total=len(orig_tokens),
                     match_source=match_source,
                     has_consolidation=work_id in self._consolidated_work_ids,
+                    canonical_citation=format_canonical_work_citation(work),
                 )
             )
 
@@ -1996,6 +2827,16 @@ class SqliteFts5SearchBackend:
                 return (18.0, False, True)
             return (8.0, False, True)
 
+        # Exact phrase match inside `tentang` / `about` subject (boosts exact multi-word subjects)
+        if q_low and len(q_subj_toks) >= 2:
+            for subj in work_subject_texts(work):
+                if q_low in subj.casefold():
+                    if is_active and is_primary:
+                        return (22.0, False, False)
+                    if is_active and is_secondary:
+                        return (19.0, False, False)
+                    return (18.0 if is_active else 7.0, False, False)
+
         title_low = str(work.get("title") or "").strip().casefold()
         if q_low and q_low in title_low:
             return (12.0 if is_active else 4.0, False, False)
@@ -2088,6 +2929,7 @@ class SqliteFts5SearchBackend:
             match_source=match_source,
             has_consolidation=work_id in self._consolidated_work_ids,
             body_suppressed=body_suppressed,
+            canonical_citation=format_canonical_work_citation(work),
         )
 
     def _probe_title_matched_work_nodes(
@@ -2266,7 +3108,46 @@ class SqliteFts5SearchBackend:
         # 2. Citation fast-path & hybrid "<citation> + <topic>" auto-scoping
         parsed = parse_citation_query(norm_query)
         if parsed is not None:
+            # 2b. Out-of-scope numbered citation guard (dynamic for v2.0-id snapshots):
+            # ALWAYS guard regional types (PERDA/PERGUB/PERBUP/PERWALI/etc.), and guard
+            # any sectoral/non-national type absent from self._present_reg_types as corpus_gap.
+            if parsed.kind == "statute" and parsed.regulation_type:
+                pr_type = parsed.regulation_type.upper()
+                if pr_type in REGIONAL_OUT_OF_SCOPE_TYPES or (
+                    pr_type not in NATIONAL_REGULATION_TYPES
+                    and pr_type not in self._present_reg_types
+                ):
+                    return SearchResultBundle(
+                        hits=[],
+                        total=0,
+                        match_mode="out_of_scope_citation",
+                        zero_result_reason="corpus_gap",
+                    )
+
             matched_works = self._resolve_citation_works(parsed)
+            # Disambiguate bare "PMK <num>/<year> <MK-rule topic>" -> PERATURAN_MK
+            # when MK procedural cues appear without Kemenkeu/tax cues.
+            if (
+                parsed.kind == "statute"
+                and parsed.regulation_type == "PMK"
+                and parsed.topic_remainder
+                and re.match(r"^\s*pmk\b", parsed.raw_match or "", re.IGNORECASE)
+                and _MK_RULE_CUE_RE.search(parsed.topic_remainder)
+                and not _KEMENKEU_CUE_RE.search(parsed.topic_remainder)
+            ):
+                mk_parsed = ParsedCitationQuery(
+                    kind="statute",
+                    regulation_type="PERATURAN_MK",
+                    number=parsed.number,
+                    year=parsed.year,
+                    pasal=parsed.pasal,
+                    ayat=parsed.ayat,
+                    topic_remainder=parsed.topic_remainder,
+                    raw_match=parsed.raw_match,
+                )
+                mk_works = self._resolve_citation_works(mk_parsed)
+                if mk_works:
+                    matched_works = mk_works
             filtered_works = [
                 w
                 for w in matched_works
@@ -2347,22 +3228,44 @@ class SqliteFts5SearchBackend:
                     zero_result_reason="citation_not_found",
                 )
 
-        # 2b. Out-of-scope numbered citation guard (Permen/PMK/Perda/Pergub/POJK/PBI):
-        # never fall through to noisy keyword OR search on numbers/years for instruments
-        # intentionally excluded from the national retrieval snapshot.
-        if re.search(
-            r"\b(?:peraturan\s+menteri(?:\s+[a-z][a-z\s-]{0,40})?|permen[a-z]*|pmk|"
-            r"peraturan\s+daerah|perda|pergub|perbup|perwali|pojk|pbi)\b"
-            r"[\s.,]*(?:nomor|no\.?)?\s*\d+[a-z0-9/.\-]*\s*(?:tahun|/)\s*(?:19|20)\d{2}\b",
-            norm_query,
-            flags=re.IGNORECASE,
-        ):
-            return SearchResultBundle(
-                hits=[],
-                total=0,
-                match_mode="out_of_scope_citation",
-                zero_result_reason="corpus_gap",
-            )
+        # 2b. Belt-and-suspenders out-of-scope numbered citation guard for phrasings not
+        # handled by parse_citation_query: regional types are always blocked; sectoral types
+        # are blocked only when absent from self._present_reg_types.
+        oos_m = _OOS_GUARD_RE.search(norm_query)
+        if oos_m:
+            oos_token = oos_m.group(0).casefold()
+            inferred_type: str | None = None
+            if re.search(r"\b(?:peraturan\s+daerah|perda|pergub|perbup|perwali|qanun)\b", oos_token):
+                inferred_type = "PERDA"
+            elif re.search(r"\b(?:peraturan\s+mahkamah\s+konstitusi|peraturan\s+mk)\b", oos_token):
+                inferred_type = "PERATURAN_MK"
+            elif re.search(r"\b(?:peraturan\s+mahkamah\s+agung|perma)\b", oos_token):
+                inferred_type = "PERMA"
+            elif re.search(r"\bpmk\b", oos_token):
+                inferred_type = "PMK"
+            elif re.search(r"\bpojk\b", oos_token):
+                inferred_type = "POJK"
+            elif re.search(r"\bpbi\b", oos_token):
+                inferred_type = "PBI"
+            elif re.search(r"\b(?:surat\s+edaran|seojk|sema|sebi)\b", oos_token):
+                inferred_type = "SE"
+            elif re.search(r"\bpermenkumham\b", oos_token):
+                inferred_type = "PERMENKUMHAM"
+            elif re.search(r"\bpermenkum\b", oos_token):
+                inferred_type = "PERMENKUM"
+            elif re.search(r"\b(?:peraturan\s+menteri|permen[a-z]*)\b", oos_token):
+                inferred_type = "PERMEN"
+            if (
+                inferred_type is None
+                or inferred_type in REGIONAL_OUT_OF_SCOPE_TYPES
+                or inferred_type not in self._present_reg_types
+            ):
+                return SearchResultBundle(
+                    hits=[],
+                    total=0,
+                    match_mode="out_of_scope_citation",
+                    zero_result_reason="corpus_gap",
+                )
 
         # Default topical search excludes PUTUSAN_MK/PUTUSAN_MA unless explicitly requested
         # (mirrors live search_court_decisions separation; perkara citations handled above).
@@ -2479,9 +3382,14 @@ class SqliteFts5SearchBackend:
             work_where: list[str] = []
             work_params: list[Any] = []
             if reg_filter:
-                ph = ",".join("?" for _ in reg_filter)
+                sql_reg_types = sorted({
+                    cand
+                    for rt in reg_filter
+                    for cand in _db_type_candidates(rt)
+                })
+                ph = ",".join("?" for _ in sql_reg_types)
                 work_where.append(f"UPPER(w.{reg_col}) IN ({ph})")
-                work_params.extend(sorted(reg_filter))
+                work_params.extend(sql_reg_types)
             if exclude_reg_types:
                 ph = ",".join("?" for _ in exclude_reg_types)
                 work_where.append(f"UPPER(w.{reg_col}) NOT IN ({ph})")
@@ -2527,6 +3435,41 @@ class SqliteFts5SearchBackend:
                 return row is not None
             except sqlite3.OperationalError:
                 return False
+
+        def _term_exists_in_corpus_fts(tok: str) -> bool:
+            raw_vars = eyd_orthographic_variants(tok)
+            safe_vars = list(
+                dict.fromkeys(
+                    re.sub(r"[^a-z0-9]", "", v.casefold())
+                    for v in sorted(raw_vars)
+                )
+            )
+            safe_vars = [v for v in safe_vars if len(v) >= 2]
+            if not safe_vars:
+                return True
+            match_expr = " OR ".join(f'"{v}"' for v in safe_vars[:6])
+            try:
+                if (
+                    "works_fts" in self._tables
+                    and self._conn.execute(
+                        "SELECT 1 FROM works_fts WHERE works_fts MATCH ? LIMIT 1",
+                        (match_expr,),
+                    ).fetchone()
+                    is not None
+                ):
+                    return True
+                if (
+                    self._nodes_fts_table
+                    and self._conn.execute(
+                        f"SELECT 1 FROM {self._nodes_fts_table} WHERE {self._nodes_fts_table} MATCH ? LIMIT 1",
+                        (match_expr,),
+                    ).fetchone()
+                    is not None
+                ):
+                    return True
+                return "works_fts" not in self._tables and not self._nodes_fts_table
+            except sqlite3.OperationalError:
+                return True
 
         # 4.0 Quoted phrase match pass (strict phrase first; never silently promote
         #     unflagged bag-of-words hits when the caller wrapped the entire query in quotes!)
@@ -2581,10 +3524,48 @@ class SqliteFts5SearchBackend:
                 work_title_scores[wid] = max(work_title_scores.get(wid, 0.0), 50.0 - idx * 2.0)
                 work_title_tokens.setdefault(wid, set()).update(orig_tokens)
 
-            # 4a. works_fts pass (title / about / aliases): AND first, union with OR
+            # 4a. works_fts pass (title / about / aliases): AND first, distinctive subsets, union with OR
             if "works_fts" in self._tables and (fts_and_q or fts_q):
                 w_rows = _query_works_fts(fts_and_q, 100) if fts_and_q else []
                 seen_wids = {int(r["work_id"]) for r in w_rows}
+                if len(w_rows) < 10 and len(orig_tokens) >= 4:
+                    subst_for_works = [
+                        t
+                        for t in orig_tokens
+                        if t not in _NON_SUBSTANTIVE_TOKENS
+                        and t not in _BOILERPLATE_FRAMING_TOKENS
+                        and not t.isdigit()
+                    ]
+                    if len(subst_for_works) < 3:
+                        subst_for_works = [
+                            t for t in orig_tokens
+                            if t not in _NON_SUBSTANTIVE_TOKENS and not t.isdigit()
+                        ]
+                    work_subsets: list[list[str]] = []
+                    if len(subst_for_works) >= 5:
+                        work_subsets.append(subst_for_works[:5])
+                        work_subsets.append(subst_for_works[-5:])
+                    if len(subst_for_works) >= 4:
+                        work_subsets.append(subst_for_works[:4])
+                        work_subsets.append(subst_for_works[-4:])
+                        if len(subst_for_works) >= 5:
+                            work_subsets.append(subst_for_works[1:5])
+                    if len(subst_for_works) >= 5:
+                        for i in range(0, min(len(subst_for_works) - 2, 6)):
+                            work_subsets.append(subst_for_works[i : i + 3])
+                    seen_work_exprs: set[str] = {fts_and_q} if fts_and_q else set()
+                    for sub_toks in work_subsets:
+                        sub_expr = self._build_fts_and_query(sub_toks, token_equiv)
+                        if not sub_expr or sub_expr in seen_work_exprs:
+                            continue
+                        seen_work_exprs.add(sub_expr)
+                        for r in _query_works_fts(sub_expr, 60):
+                            wid_r = int(r["work_id"])
+                            if wid_r not in seen_wids:
+                                w_rows.append(r)
+                                seen_wids.add(wid_r)
+                        if len(seen_wids) >= 120:
+                            break
                 if fts_q and fts_q != fts_and_q:
                     for r in _query_works_fts(fts_q, 150):
                         if int(r["work_id"]) not in seen_wids:
@@ -2840,9 +3821,24 @@ class SqliteFts5SearchBackend:
             if (exact_s or cont_s) and best_node is not None and best_node_cov > title_cov:
                 cross_field_bonus = 18.0 * (best_node_cov - title_cov)
 
-            raw_score = t_score + body_score + cross_field_bonus
             auth_w = AUTHORITY_WEIGHTS.get(self._work_reg_type(w), 0.95)
             stat_w = STATUS_WEIGHTS.get(self._work_status(w), 1.0)
+            subst_denom = max(1, len(substantive_orig) if substantive_orig else len(orig_tokens))
+            title_subst_cov = subst_title_matched / subst_denom
+            high_title_match = (
+                exact_s
+                or cont_s
+                or (subst_title_matched >= 3 and title_subst_cov >= 0.80)
+                or (len(orig_tokens) <= 4 and title_cov >= 0.90)
+            )
+            title_overlap_bonus = 0.0
+            if not exact_s and subst_title_matched >= 3 and title_subst_cov >= 0.80:
+                is_active_w = self._work_status(w) not in _INACTIVE_STATUSES
+                title_overlap_bonus = (28.0 if is_active_w else 22.0) * title_subst_cov
+            if stat_w < 0.72 and high_title_match:
+                stat_w = 0.72
+
+            raw_score = t_score + body_score + cross_field_bonus + title_overlap_bonus
             year_val = int(w.get("year") or 1945)
             recency_bonus = 1.0 + max(0.0, min(0.15, (year_val - 1945) / 600.0))
             final_score = raw_score * (0.5 + cov) * auth_w * stat_w * recency_bonus
@@ -2916,6 +3912,113 @@ class SqliteFts5SearchBackend:
         if strong_records:
             strong_records.sort(key=lambda rec: (-rec[0], -rec[1], rec[2]))
             total_strong = len(strong_records)
+
+            # P1: Transparent query coverage & corpus zero-hit telemetry on
+            # corpus-wide topical searches (no law_id, no citation/alias/phrase fast-path).
+            unmatched_terms: list[str] = []
+            corpus_zero_hit_terms: list[str] = []
+            top_match_coverage: float | None = None
+            coverage_warning: str | None = None
+            top_rec_is_fast_path = bool(
+                phrase_short_circuit
+                or strong_records[0][2] in alias_wid_set
+                or strong_records[0][2] in syn_cit_wid_set
+            )
+            if not top_rec_is_fast_path and len(substantive_orig) >= 2:
+                top3_recs = strong_records[:3]
+                top3_tok_sets: list[set[str]] = []
+                union_top3_toks: set[str] = set()
+                for _fs, _yr, wid_t, w_t, _cov_t, _mc_t, rnodes_t, _st_t in top3_recs:
+                    t_toks = set(candidate_title_toks_map.get(wid_t, set()))
+                    if not t_toks:
+                        t_toks = set(
+                            _tokenize_words(
+                                f"{w_t.get('title') or ''} {w_t.get('about') or ''}"
+                            )
+                        )
+                    b_toks: set[str] = set()
+                    if rnodes_t:
+                        bn = rnodes_t[0]
+                        b_toks = set(
+                            _tokenize_words(
+                                f"{bn.get('label') or ''} {bn.get('content_text') or ''}"
+                            )
+                        )
+                    hit_toks = t_toks | b_toks
+                    top3_tok_sets.append(hit_toks)
+                    union_top3_toks.update(hit_toks)
+
+                top_subst_cov = max(
+                    self._token_coverage_details(substantive_orig, token_equiv, ht)[0]
+                    for ht in top3_tok_sets
+                )
+                top_match_coverage = round(top_subst_cov, 2)
+                for term in substantive_orig:
+                    if self._token_coverage_details([term], token_equiv, union_top3_toks)[1] == 0:
+                        unmatched_terms.append(term)
+
+                if unmatched_terms:
+                    for term in unmatched_terms:
+                        if (
+                            len(term) >= 4
+                            and not term.isdigit()
+                            and term not in _NON_SUBSTANTIVE_TOKENS
+                            and term not in _BOILERPLATE_FRAMING_TOKENS
+                            and not _term_exists_in_corpus_fts(term)
+                        ):
+                            corpus_zero_hit_terms.append(term)
+
+                    if corpus_zero_hit_terms or top_subst_cov < 0.75:
+                        cov_pct = round(top_subst_cov * 100)
+                        if corpus_zero_hit_terms:
+                            coverage_warning = (
+                                "Distinctive query term(s) matched 0 documents in the corpus: "
+                                f"{', '.join(corpus_zero_hit_terms)}. Top match covers {cov_pct}% of "
+                                "substantive query terms; verify existence before citing."
+                            )
+                        else:
+                            coverage_warning = (
+                                f"Top results did not match query term(s): {', '.join(unmatched_terms)} "
+                                f"(best coverage {cov_pct}%). Verify applicability before citing."
+                            )
+
+                # Principled demotion: distinctive zero-hit term AND low top coverage (< 0.70)
+                if corpus_zero_hit_terms and top_subst_cov < 0.70:
+                    demoted_hits: list[SearchHit] = []
+                    for final_score, _yr, wid, w, cov, matched_cnt, ranked_nodes, source_tag in top3_recs:
+                        nodes_by_id, matching_pasals = (
+                            self._hydrate_work_locators(wid, ranked_nodes)
+                            if ranked_nodes
+                            else ({}, [])
+                        )
+                        demoted_hits.append(
+                            self._make_work_hit(
+                                w,
+                                score=final_score,
+                                match_source=source_tag,
+                                node=ranked_nodes[0] if ranked_nodes else None,
+                                nodes_by_id=nodes_by_id if ranked_nodes else None,
+                                matching_pasals=matching_pasals,
+                                coverage=cov,
+                                tokens_matched=matched_cnt,
+                                tokens_total=len(orig_tokens),
+                                highlight_terms=highlight_terms,
+                            )
+                        )
+                    return SearchResultBundle(
+                        hits=[],
+                        total=0,
+                        match_mode="fts",
+                        expanded_synonyms=added_syns,
+                        zero_result_reason="no_strong_match",
+                        low_confidence=True,
+                        weak_candidates=demoted_hits,
+                        unmatched_terms=unmatched_terms,
+                        corpus_zero_hit_terms=corpus_zero_hit_terms,
+                        top_match_coverage=top_match_coverage,
+                        coverage_warning=coverage_warning,
+                    )
+
             page_records = strong_records[safe_offset : safe_offset + safe_limit]
             top_hits: list[SearchHit] = []
             for final_score, _yr, wid, w, cov, matched_cnt, ranked_nodes, source_tag in page_records:
@@ -2938,13 +4041,46 @@ class SqliteFts5SearchBackend:
                         highlight_terms=highlight_terms,
                     )
                 )
+            # v4.0: Flag explicit statute citation or MK perkara in mixed query matching 0 returned hits
+            explicit_cit_missed = False
+            if parsed is not None and top_hits and not top_rec_is_fast_path:
+                if parsed.kind == "statute" and parsed.regulation_type and parsed.number and parsed.year:
+                    p_num_n = str(parsed.number).lstrip("0") or "0"
+                    p_yr_n = int(parsed.year)
+                    p_rt_n = str(parsed.regulation_type).upper()
+                    explicit_cit_missed = not any(
+                        str(h.regulation_type or "").upper() == p_rt_n
+                        and (str(h.number or "").lstrip("0") or "0") == p_num_n
+                        and h.year == p_yr_n
+                        for h in top_hits
+                    )
+                elif parsed.kind == "perkara" and parsed.perkara_key:
+                    explicit_cit_missed = not any(
+                        parsed.perkara_key in (normalize_perkara_number(h.citation) or "")
+                        for h in top_hits
+                    )
+            if explicit_cit_missed:
+                trap_msg = (
+                    "LOW CONFIDENCE / NO DIRECT MATCH: Top results do not jointly match the core "
+                    "queried concepts or citation. Do NOT extrapolate that the queried statute, "
+                    "provision, or MK override exists — verify with resolve_law or "
+                    "verify_legal_citations, and abstain if absent."
+                )
+                coverage_warning = f"{trap_msg} {coverage_warning}" if coverage_warning else trap_msg
+                if top_match_coverage is None:
+                    top_match_coverage = 0.0
             return SearchResultBundle(
                 hits=top_hits,
                 total=total_strong,
                 match_mode="phrase" if phrase_short_circuit else "fts",
                 expanded_synonyms=added_syns,
                 zero_result_reason=None,
+                low_confidence=explicit_cit_missed,
                 phrase_matched=True if phrase_short_circuit else None,
+                unmatched_terms=unmatched_terms if coverage_warning else [],
+                corpus_zero_hit_terms=corpus_zero_hit_terms,
+                top_match_coverage=top_match_coverage if coverage_warning else None,
+                coverage_warning=coverage_warning,
             )
 
         # No strong matches — return honest low_confidence + weak_candidates if sub-threshold hits exist

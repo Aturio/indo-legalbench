@@ -109,6 +109,7 @@ class AgentConfig(BaseModel):
     pricing_snapshot_ref: str | None = None
     track: str = "closed"
     mcp_servers: list[MCPServerConfig] = Field(default_factory=list)
+    forward_mcp_instructions: bool = False
     api_base: str | None = None
     api_key: str | None = None
     extra_litellm_kwargs: dict[str, Any] = Field(default_factory=dict)
@@ -331,6 +332,7 @@ class MCPStreamableHTTPClient:
         self._session_id: str | None = None
         self._request_id: int = 0
         self._initialized: bool = False
+        self.server_instructions: str | None = None
         self._max_retries: int = max(0, int(max_retries))
         self._base_backoff_sec: float = max(0.0, float(base_backoff_sec))
         self._max_backoff_sec: float = max(self._base_backoff_sec, float(max_backoff_sec))
@@ -444,6 +446,10 @@ class MCPStreamableHTTPClient:
         # Some minimal MCP servers don't require notifications/initialized
         with contextlib.suppress(Exception):
             await self._rpc("notifications/initialized", is_notification=True)
+        raw_inst = result.get("instructions") if isinstance(result, dict) else None
+        self.server_instructions = (
+            raw_inst.strip() if isinstance(raw_inst, str) and raw_inst.strip() else None
+        )
         self._initialized = True
         return result
 
@@ -656,16 +662,24 @@ class IndoLegalBenchAgent(_HarborBaseAgent):
 
         try:
             # Connect to configured MCP servers (Tracks 2 & 3 only; Track 1 has 0 tools)
+            collected_instructions: list[str] = []
             for srv in servers:
                 client = self._mcp_client_factory(srv)
                 await asyncio.wait_for(client.initialize(), timeout=max(1.0, deadline - time.monotonic()))
                 clients.append(client)
+                srv_inst = getattr(client, "server_instructions", None)
+                if self.config.forward_mcp_instructions and isinstance(srv_inst, str) and srv_inst.strip():
+                    collected_instructions.append(srv_inst.strip())
                 srv_tools = await asyncio.wait_for(client.list_tools(), timeout=max(1.0, deadline - time.monotonic()))
                 for tool in srv_tools:
                     raw_name = str(tool["name"])
                     exposed_name = raw_name if raw_name not in tool_dispatch else f"{srv.name}__{raw_name}"
                     tool_dispatch[exposed_name] = (client, raw_name)
                     openai_tools.append(_mcp_tool_to_openai_spec(tool, exposed_name))
+            if collected_instructions:
+                sys_content = "\n\n".join(collected_instructions)
+                messages.insert(0, {"role": "system", "content": sys_content})
+                writer.write_step(source="system", message=sys_content)
 
             budget_exhausted_notified = False
             while True:

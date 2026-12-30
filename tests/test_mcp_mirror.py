@@ -622,6 +622,7 @@ def test_fastmcp_wire_contract_and_health(mirror: PasalFrozenMirror) -> None:
                 "get_law_context",
                 "read_law",
                 "search_court_decisions",
+                "verify_legal_citations",
             ]
             # Verify tools/list + instructions stays compact (<= 9,500 B)
             tools_payload = json.dumps(

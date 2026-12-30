@@ -1,4 +1,4 @@
-"""Frozen deterministic Indonesian statutory & MK citation normalizer (`v1.0-id`).
+"""Deterministic Indonesian statutory & MK citation normalizer (`v1.0-id` + `v2.0-id` sectoral/court rules).
 
 Implements PLAN.md §6:
 - Universal tuple: `(jurisdiction, instrument_type, number, year, section_scope, provision_path)`
@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 class CitationNormalizationError(ValueError):
@@ -37,6 +37,7 @@ class CanonicalCitation:
     year: int
     section_scope: str | None
     provision_path: str | None
+    issuing_body: str | None = field(default=None, compare=False)
 
     def as_tuple(self) -> tuple[str, str, str, int, str | None, str | None]:
         return (
@@ -322,6 +323,24 @@ def _is_valid_roman(s: str) -> bool:
     )
 
 
+def strip_leading_zeros_number(s: str | int) -> str:
+    """Strip leading zeros from numeric segments while preserving structure.
+
+    Examples:
+        "005" -> "5"
+        "001/2023" -> "1/2023"
+        "001A" -> "1A"
+        "00" -> "0"
+        "001-021-022/PUU-I/2003" -> "1-21-22/PUU-I/2003"
+        "005/PMK.010/2022" -> "5/PMK.10/2022"
+        "XI" -> "XI"
+    """
+    text = str(s).strip()
+    if not text:
+        return ""
+    return re.sub(r"\d+", lambda m: str(int(m.group(0))), text)
+
+
 # ---------------------------------------------------------------------------
 # Putusan MK perkara_number normalization
 # ---------------------------------------------------------------------------
@@ -390,11 +409,8 @@ def normalize_perkara_number(raw: str) -> tuple[str, list[str]]:
 
     # Strip leading zeros from numeric tokens in sequence and lane
     # Preserve dot vs hyphen separators inside seq_raw while normalizing zeros
-    def _strip_seg_zeros(segment: str) -> str:
-        return re.sub(r"\d+", lambda mm: str(int(mm.group(0))), segment)
-
-    seq_canon = _strip_seg_zeros(seq_raw)
-    lane_canon = _strip_seg_zeros(lane_raw)
+    seq_canon = strip_leading_zeros_number(seq_raw)
+    lane_canon = strip_leading_zeros_number(lane_raw)
     canonical = f"{seq_canon}/{lane_canon}/{year_str}"
 
     # Expand joined dockets like 001-021-022/PUU-I/2003 (purely hyphen-separated integers)
@@ -621,6 +637,12 @@ _TYPE_SPECS: list[tuple[str, str, bool]] = [
     (r"peraturan\s+mk", "PERATURAN_MK", False),
     (r"peraturan_mk", "PERATURAN_MK", False),
     (r"permk", "PERATURAN_MK", False),
+    (
+        r"pmk\s*\(\s*(?:mahkamah\s+konstitusi|mk)(?:\s+(?:ri|republik\s+indonesia))?\s*\)",
+        "PERATURAN_MK",
+        False,
+    ),
+    (r"pmk\s+(?:mahkamah\s+konstitusi|mk)", "PERATURAN_MK", False),
     # Supreme Court
     (r"peraturan\s+mahkamah\s+agung", "PERMA", False),
     (r"perma", "PERMA", False),
@@ -635,7 +657,7 @@ _TYPE_SPECS: list[tuple[str, str, bool]] = [
     (r"permenkum", "PERMENKUM", False),
     # General Ministerial Regulations & Decisions (with optional ministry qualifier)
     (r"peraturan\s+menteri", "PERMEN", True),
-    (r"permen[a-z]+", "PERMEN", False),
+    (r"permen[a-z\-]+", "PERMEN", False),
     (r"permen", "PERMEN", True),
     (r"keputusan\s+menteri", "KEPMEN", True),
     (r"kepmen[a-z]*", "KEPMEN", True),
@@ -658,10 +680,16 @@ _TYPE_SPECS: list[tuple[str, str, bool]] = [
     (r"peraturan\s+(?:kepala\s+)?otorita\s+ikn", "PEROTORITA", False),
     (r"perotorita", "PEROTORITA", False),
     (r"peraturan\s+(?:badan|lembaga|komisi)", "PERBAN", True),
+    (r"peraturan\s+kepala", "PERBAN", True),
+    (
+        r"peraturan\s+(?:bpom|bpn|lkpp|bkpm|bkn|bnpb|bpk|bpkp|bps|brin|bmkg|bappenas|bssn|basarnas|bnn|kpk|kppu|ombudsman|komnas\s+ham)",
+        "PERBAN",
+        True,
+    ),
     (r"perban", "PERBAN", True),
     # Director-General / Secretary-General ESDM & Circulars
     (r"surat\s+edaran", "SE", True),
-    (r"se(?:ma|ojk|bi|men|dirjen)?", "SE", True),
+    (r"se\.?(?:ma|ojk|bi|mk|men[a-z]*|dirjen[a-z]*)?", "SE", True),
     (r"peraturan\s+direktur\s+jenderal", "PERDIRJEN_MINERBA", True),
     (r"keputusan\s+direktur\s+jenderal", "KEPDIRJEN_MINERBA", True),
     # Regional Regulations (with optional province/city/regency qualifier)
@@ -697,8 +725,11 @@ _NUMBER_YEAR_TAIL = (
     r"(?P<num_pbi>\d{1,3}/\d{1,3})\s*/\s*PBI\s*/\s*(?:tahun\s+)?(?P<year_pbi>\d{4})"
     r"|"
     r"(?:(?:nomor|no\.?)\s+)?"
+    r"(?P<num_bi_se>\d{1,3}/\d{1,3})\s*/\s*(?P<mid_bi_se>[A-Z][A-Z0-9.]{0,11})\s*/\s*(?:tahun\s+)?(?P<year_bi_se>\d{4})"
+    r"|"
+    r"(?:(?:nomor|no\.?)\s+)?"
     r"(?P<num_mid>(?:\d{1,4}[A-Za-z]?|[IVXLCDM]{1,7}))\s*/\s*"
-    r"(?:MPRS?|PNPS|PMK(?:\.\d+)?|POJK(?:\.\d+)?|SE(?:\.[A-Z0-9]+)?|PERMEN[A-Z0-9.]*|KPU|RI|[A-Z]{2,8}(?:\.\d+)?)\s*/\s*"
+    r"(?P<mid_code>MPRS?|PNPS|PMK(?:\.\d+)?|POJK(?:\.\d+)?|SE(?:\.[A-Z0-9]+)?|PERMEN[A-Z0-9.]*|KPU|RI|[A-Z]{2,12}(?:\.\d+)?)\s*/\s*"
     r"(?:tahun\s+)?(?P<year_mid>\d{4})"
     r"|"
     r"(?:(?:nomor|no\.?)\s+)?"
@@ -712,8 +743,8 @@ _NUMBER_YEAR_TAIL = (
 _COMPILED_TYPE_PATTERNS: list[tuple[re.Pattern[str], str]] = []
 for _pat, _code, _allows_qual in _TYPE_SPECS:
     if _allows_qual:
-        # Optional issuing body qualifier (up to 6 non-digit words before Nomor/No./digit)
-        _qual = r"(?:\s+(?!(?:nomor|no\.?|tahun|pasal|ayat|huruf|angka)\b)[A-Za-z.\-]+){0,6}"
+        # Optional issuing body qualifier (up to 8 non-digit words before Nomor/No./digit)
+        _qual = r"(?:\s+(?!(?:nomor|no\.?|tahun|pasal|ayat|huruf|angka)\b)[A-Za-z][A-Za-z.\-/]*){0,8}"
     else:
         _qual = r"(?:\s+(?:ri|republik\s+indonesia))?"
     _full = re.compile(
@@ -721,6 +752,304 @@ for _pat, _code, _allows_qual in _TYPE_SPECS:
         re.IGNORECASE,
     )
     _COMPILED_TYPE_PATTERNS.append((_full, _code))
+
+# Historical Indonesian statutory alias: "UU No. X Prp Tahun Y" / "UU X/Prp/Y" -> PERPPU
+# (Must run BEFORE standard UU matching so "UU 2/Prp/1960" is not captured as UU.)
+_UU_PRP_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9])(?:undang[\-\s]+undang|uu)(?:\s+(?:ri|republik\s+indonesia))?\s+"
+    r"(?:(?:nomor|no\.?)\s+)?(?P<num>\d{1,4}[A-Za-z]?)"
+    r"(?:\s*/\s*prp\.?\s*/\s*|\s+prp\.?\s+(?:tahun\s+)?|\s+prp\.?\s*/\s*)"
+    r"(?:tahun\s+)?(?P<year>\d{4})(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+
+# Bare / slug-composite sectoral & circular citations without standard leading type words
+_BARE_COMPOSITE_PATTERNS: list[tuple[re.Pattern[str], str, str]] = [
+    # Kemenkeu PMK: "214-pmk-04-2008", "PMK 214-pmk-04-2008", "168/PMK.03/2023"
+    (
+        re.compile(
+            r"(?<![A-Za-z0-9])(?:(?:pmk|permenkeu)(?:\s+(?:nomor|no\.?))?\s+)?"
+            r"(?P<num>\d{1,4}[A-Za-z]?)-pmk-\d{1,3}-(?P<year>\d{4})(?![A-Za-z0-9])",
+            re.IGNORECASE,
+        ),
+        "PMK",
+        "plain",
+    ),
+    (
+        re.compile(
+            r"(?<![A-Za-z0-9])(?P<num>\d{1,4}[A-Za-z]?)\s*/\s*PMK(?:\.\d{1,3})?\s*/\s*(?:tahun\s+)?(?P<year>\d{4})(?![A-Za-z0-9])",
+            re.IGNORECASE,
+        ),
+        "PMK",
+        "plain",
+    ),
+    # OJK POJK: "63-pojk-05-2016", "POJK 63-pojk-05-2016", "11/POJK.03/2020"
+    (
+        re.compile(
+            r"(?<![A-Za-z0-9])(?:(?:pojk|peraturan\s+ojk)(?:\s+(?:nomor|no\.?))?\s+)?"
+            r"(?P<num>\d{1,4}[A-Za-z]?)-pojk-\d{1,3}-(?P<year>\d{4})(?![A-Za-z0-9])",
+            re.IGNORECASE,
+        ),
+        "POJK",
+        "plain",
+    ),
+    (
+        re.compile(
+            r"(?<![A-Za-z0-9])(?P<num>\d{1,4}[A-Za-z]?)\s*/\s*POJK(?:\.\d{1,3})?\s*/\s*(?:tahun\s+)?(?P<year>\d{4})(?![A-Za-z0-9])",
+            re.IGNORECASE,
+        ),
+        "POJK",
+        "plain",
+    ),
+    # Bank Indonesia PBI: "22/23/PBI/2020", "9/PBI/2023", "PBI 22/23/2020"
+    (
+        re.compile(
+            r"(?<![A-Za-z0-9])(?P<num>\d{1,3}/\d{1,3}|\d{1,4}[A-Za-z]?)\s*/\s*PBI\s*/\s*(?:tahun\s+)?(?P<year>\d{4})(?![A-Za-z0-9])",
+            re.IGNORECASE,
+        ),
+        "PBI",
+        "plain",
+    ),
+    (
+        re.compile(
+            r"(?<![A-Za-z0-9])(?:peraturan\s+bank\s+indonesia|pbi)(?:\s+(?:ri|republik\s+indonesia))?\s+"
+            r"(?:(?:nomor|no\.?)\s+)?(?P<num>\d{1,3}/\d{1,3})\s*/\s*(?P<year>\d{4})(?![A-Za-z0-9])",
+            re.IGNORECASE,
+        ),
+        "PBI",
+        "plain",
+    ),
+    # SE / SEOJK / SEMA / SEBI composite & slug forms (preserving full composite number!)
+    (
+        re.compile(
+            r"(?<![A-Za-z0-9])(?:(?:seojk|se\.?\s*ojk|se)(?:\s+(?:nomor|no\.?))?\s+)?"
+            r"(?P<num>\d{1,4}[A-Za-z]?)-?seojk-?(?P<unit>\d{1,3})-?(?P<year>\d{4})(?![A-Za-z0-9])",
+            re.IGNORECASE,
+        ),
+        "SE",
+        "seojk_slug",
+    ),
+    (
+        re.compile(
+            r"(?<![A-Za-z0-9])(?:(?:sema|se\.?\s*ma)(?:\s+(?:nomor|no\.?))?\s+)?"
+            r"(?P<num>\d{1,4}[A-Za-z]?)-sema-(?P<year>\d{4})(?![A-Za-z0-9])",
+            re.IGNORECASE,
+        ),
+        "SE",
+        "sema_slug",
+    ),
+    (
+        re.compile(
+            r"(?<![A-Za-z0-9])(?P<num>\d{1,4}[A-Za-z]?)\s*/\s*(?P<mid>SE(?:OJK|MA|BI|MK)(?:\.\d{1,3})?)\s*/\s*(?:tahun\s+)?(?P<year>\d{4})(?![A-Za-z0-9])",
+            re.IGNORECASE,
+        ),
+        "SE",
+        "se_mid",
+    ),
+    (
+        re.compile(
+            r"(?<![A-Za-z0-9])SE-(?P<num>\d{1,4}[A-Za-z]?)\s*/\s*(?P<mid>[A-Z][A-Z0-9.]{0,11})\s*/\s*(?:tahun\s+)?(?P<year>\d{4})(?![A-Za-z0-9])",
+            re.IGNORECASE,
+        ),
+        "SE",
+        "se_mid",
+    ),
+]
+
+
+_PERMEN_ISSUER_ALIASES: dict[str, str] = {
+    "kes": "kesehatan",
+    "kesehatan": "kesehatan",
+    "dag": "perdagangan",
+    "perdagangan": "perdagangan",
+    "hub": "perhubungan",
+    "perhubungan": "perhubungan",
+    "aker": "ketenagakerjaan",
+    "naker": "ketenagakerjaan",
+    "akertrans": "ketenagakerjaan",
+    "ketenagakerjaan": "ketenagakerjaan",
+    "tenaga_kerja": "ketenagakerjaan",
+    "tenaga_kerja_dan_transmigrasi": "ketenagakerjaan",
+    "keu": "keuangan",
+    "keuangan": "keuangan",
+    "dikbud": "dikbud",
+    "pendidikan_dan_kebudayaan": "dikbud",
+    "dikbudristek": "dikbudristek",
+    "pendidikan_kebudayaan_riset_dan_teknologi": "dikbudristek",
+    "esdm": "esdm",
+    "energi_dan_sumber_daya_mineral": "esdm",
+    "pupr": "pupr",
+    "pekerjaan_umum_dan_perumahan_rakyat": "pupr",
+    "lhk": "lhk",
+    "lingkungan_hidup_dan_kehutanan": "lhk",
+    "lh": "lingkungan_hidup",
+    "lingkungan_hidup": "lingkungan_hidup",
+    "kominfo": "kominfo",
+    "komunikasi_dan_informatika": "kominfo",
+    "komdigi": "komdigi",
+    "komunikasi_dan_digital": "komdigi",
+    "perin": "perindustrian",
+    "perindustrian": "perindustrian",
+    "ag": "agama",
+    "agama": "agama",
+    "dagri": "dalam_negeri",
+    "dalam_negeri": "dalam_negeri",
+    "lu": "luar_negeri",
+    "luar_negeri": "luar_negeri",
+    "han": "pertahanan",
+    "pertahanan": "pertahanan",
+    "tan": "pertanian",
+    "pertanian": "pertanian",
+    "kp": "kkp",
+    "kkp": "kkp",
+    "kelautan_dan_perikanan": "kkp",
+    "panrb": "pan_rb",
+    "pan_rb": "pan_rb",
+    "pendayagunaan_aparatur_negara_dan_reformasi_birokrasi": "pan_rb",
+    "atr": "atr_bpn",
+    "atr_bpn": "atr_bpn",
+    "agraria_dan_tata_ruang": "atr_bpn",
+    "agraria_dan_tata_ruang_kepala_badan_pertanahan_nasional": "atr_bpn",
+    "kumham": "kumham",
+    "hukum_dan_hak_asasi_manusia": "kumham",
+    "kum": "hukum",
+    "hukum": "hukum",
+    "setneg": "setneg",
+    "sos": "sosial",
+    "sosial": "sosial",
+    "parekraf": "parekraf",
+    "pora": "pora",
+    "bumn": "bumn",
+    "pppa": "pppa",
+    "desa": "desa",
+    "pkp": "pkp",
+    "imipas": "imipas",
+}
+
+_PERBAN_ISSUER_ALIASES: dict[str, str] = {
+    "bpom": "bpom",
+    "pengawas_obat_dan_makanan": "bpom",
+    "badan_pengawas_obat_dan_makanan": "bpom",
+    "bpn": "bpn",
+    "pertanahan_nasional": "bpn",
+    "badan_pertanahan_nasional": "bpn",
+    "lkpp": "lkpp",
+    "kebijakan_pengadaan_barang_jasa_pemerintah": "lkpp",
+    "lembaga_kebijakan_pengadaan_barang_jasa_pemerintah": "lkpp",
+    "bkpm": "bkpm",
+    "koordinasi_penanaman_modal": "bkpm",
+    "badan_koordinasi_penanaman_modal": "bkpm",
+    "bkn": "bkn",
+    "kepegawaian_negara": "bkn",
+    "badan_kepegawaian_negara": "bkn",
+    "bnpb": "bnpb",
+    "nasional_penanggulangan_bencana": "bnpb",
+    "badan_nasional_penanggulangan_bencana": "bnpb",
+    "bpk": "bpk",
+    "pemeriksa_keuangan": "bpk",
+    "badan_pemeriksa_keuangan": "bpk",
+    "bpkp": "bpkp",
+    "pengawasan_keuangan_dan_pembangunan": "bpkp",
+    "badan_pengawasan_keuangan_dan_pembangunan": "bpkp",
+    "bps": "bps",
+    "pusat_statistik": "bps",
+    "badan_pusat_statistik": "bps",
+    "brin": "brin",
+    "riset_dan_inovasi_nasional": "brin",
+    "badan_riset_dan_inovasi_nasional": "brin",
+    "bmkg": "bmkg",
+    "meteorologi_klimatologi_dan_geofisika": "bmkg",
+    "badan_meteorologi_klimatologi_dan_geofisika": "bmkg",
+    "bnn": "bnn",
+    "narkotika_nasional": "bnn",
+    "badan_narkotika_nasional": "bnn",
+    "bssn": "bssn",
+    "siber_dan_sandi_negara": "bssn",
+    "badan_siber_dan_sandi_negara": "bssn",
+    "kpk": "kpk",
+    "pemberantasan_korupsi": "kpk",
+    "komisi_pemberantasan_korupsi": "kpk",
+    "kppu": "kppu",
+    "pengawas_persaingan_usaha": "kppu",
+    "komisi_pengawas_persaingan_usaha": "kppu",
+    "kpu": "kpu",
+    "pemilihan_umum": "kpu",
+    "komisi_pemilihan_umum": "kpu",
+    "komnas_ham": "komnas_ham",
+    "nasional_hak_asasi_manusia": "komnas_ham",
+    "komisi_nasional_hak_asasi_manusia": "komnas_ham",
+}
+
+
+def _slugify_issuer(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", text.strip().lower()).strip("_")
+
+
+def _extract_issuing_body(instrument_type: str, prefix_text: str) -> str | None:
+    """Extract a normalized lowercase issuing ministry/agency slug where applicable."""
+    if instrument_type == "PMK":
+        return "keuangan"
+    if instrument_type == "PERMENKUMHAM":
+        return "kumham"
+    if instrument_type == "PERMENKUM":
+        return "hukum"
+    if instrument_type == "PKPU":
+        return "kpu"
+    if instrument_type not in ("PERMEN", "PERBAN"):
+        return None
+
+    p = re.sub(r"\s+", " ", prefix_text.strip())
+    p = re.sub(r"\s+(?:nomor|no\.?)\s*$", "", p, flags=re.IGNORECASE).strip()
+    p = re.sub(r"\s+(?:ri|republik\s+indonesia)\s*$", "", p, flags=re.IGNORECASE).strip()
+
+    if instrument_type == "PERMEN":
+        m = re.match(r"^(?:peraturan\s+menteri|permen)\s*(.*)$", p, re.IGNORECASE)
+        if not m:
+            return None
+        tail = m.group(1).strip(" .-/")
+        if not tail:
+            return None
+        slug = _slugify_issuer(tail)
+        if not slug:
+            return None
+        return _PERMEN_ISSUER_ALIASES.get(slug, slug)
+
+    # PERBAN
+    m = re.match(
+        r"^(?:peraturan\s+(?:kepala\s+)?|perban\s*)(.*)$",
+        p,
+        re.IGNORECASE,
+    )
+    if not m:
+        return None
+    tail = m.group(1).strip(" .-/")
+    if not tail:
+        return None
+    slug = _slugify_issuer(tail)
+    if not slug or slug in ("badan", "lembaga", "komisi"):
+        return None
+    return _PERBAN_ISSUER_ALIASES.get(slug, slug)
+
+
+def _extract_se_agency(prefix_text: str) -> str | None:
+    p = prefix_text.lower()
+    if re.search(r"\bmahkamah\s+agung\b|\bsema\b|\bse\.?\s*ma\b", p):
+        return "SEMA"
+    if re.search(r"\botoritas\s+jasa\s+keuangan\b|\bseojk\b|\bse\.?\s*ojk\b", p):
+        return "SEOJK"
+    if re.search(r"\bbank\s+indonesia\b|\bsebi\b|\bse\.?\s*bi\b", p):
+        return "SEBI"
+    if re.search(r"\bmahkamah\s+konstitusi\b|\bsemk\b|\bse\.?\s*mk\b", p):
+        return "SEMK"
+    if re.search(r"\b(?:menteri\s+keuangan|kemenkeu)\b|\bsemenkeu\b", p):
+        return "SEMENKEU"
+    if re.search(r"\b(?:menteri\s+ketenagakerjaan|kemnaker|menaker)\b|\bsemenaker\b", p):
+        return "SEMENAKER"
+    if re.search(r"\bdirektur\s+jenderal\b|\bdirjen\b|\bsedirjen\b", p):
+        return "SEDIRJEN"
+    if re.search(r"\bmenteri\b|\bsemen\b", p):
+        return "SEMEN"
+    return None
 
 # Precompile frozen alias regexes (longest first to avoid partial matches like "uud 1945" before "perubahan kedua uud 1945")
 def _alias_to_regex(alias_key: str) -> re.Pattern[str]:
@@ -837,8 +1166,20 @@ def _parse_provision_path(prov_text: str, raw: str) -> str | None:
         r"(?:huruf|subhuruf)\s+(?P<h>[a-z]{1,2})(?=\s|$|[,;.)])",
         re.IGNORECASE,
     )
+    bagian_re = re.compile(
+        r"(?:bagian)\s+(?P<b>[a-z]{1,2}|\d{1,3}|[IVXLCDM]{1,6})(?=\s|$|[,;.)])",
+        re.IGNORECASE,
+    )
+    ketentuan_re = re.compile(
+        r"^(?:ketentuan)\s+(?P<ord>pertama|kedua|ketiga|keempat|kelima)(?=\s|$|[,;(])",
+        re.IGNORECASE,
+    )
     angka_re = re.compile(
         r"(?:angka|butir)\s+(?P<a>\d{1,4}[a-z]?)(?=\s|$|[,;.)])",
+        re.IGNORECASE,
+    )
+    butir_letter_re = re.compile(
+        r"butir\s+(?P<b>[a-z])(?=\s|$|[,;.)])",
         re.IGNORECASE,
     )
 
@@ -850,6 +1191,12 @@ def _parse_provision_path(prov_text: str, raw: str) -> str | None:
             break
 
         sub = cleaned[pos:]
+
+        m = ketentuan_re.match(sub)
+        if m and not segments:
+            segments.append(f"ketentuan:{m.group('ord').lower()}")
+            pos += m.end()
+            continue
 
         m = pasal_re.match(sub)
         if m:
@@ -918,13 +1265,31 @@ def _parse_provision_path(prov_text: str, raw: str) -> str | None:
             pos += m.end()
             continue
 
+        if segments:
+            m = butir_letter_re.match(sub)
+            if m:
+                segments.append(f"huruf:{m.group('b').lower()}")
+                pos += m.end()
+                continue
+
+            m = bagian_re.match(sub)
+            if m:
+                bval = m.group("b").lower()
+                if bval.isdigit():
+                    bval = str(int(bval))
+                segments.append(f"bagian:{bval}")
+                pos += m.end()
+                continue
+
         raise CitationNormalizationError(
             "unparseable",
             f"Unrecognized provision token near {sub!r} in {raw!r}",
             raw,
         )
 
-    if not segments or not any(s.startswith("pasal:") for s in segments):
+    if not segments or not any(
+        s.startswith(("pasal:", "ketentuan:")) for s in segments
+    ):
         raise CitationNormalizationError(
             "unparseable",
             f"Provision clause missing Pasal in {raw!r}",
@@ -933,20 +1298,35 @@ def _parse_provision_path(prov_text: str, raw: str) -> str | None:
     return "/".join(segments)
 
 
-def _extract_scope_and_clean(text: str) -> tuple[str | None, str]:
-    """Extract section_scope keyword(s) and return `(scope, remaining_text)`."""
+_PENJELASAN_UMUM_SUBCLAUSE_RE = re.compile(
+    r"^(?:umum|"
+    r"(?:bagian|paragraf|alinea|angka|butir|huruf)\s+(?:\d{1,4}[a-z]?|[IVXLCDM]{1,7}|[a-z])|"
+    r"[IVXLCDM]{1,7})$",
+    re.IGNORECASE,
+)
+
+
+def _extract_scope_and_clean(text: str) -> tuple[str | None, str, bool]:
+    """Extract section_scope keyword(s) and return `(scope, remaining_text, is_penjelasan_umum)`."""
     found_scope: str | None = None
+    is_penjelasan_umum = False
     rem = text
     for pat, scope_val in _SCOPE_PATTERNS:
         m = pat.search(rem)
         if m:
             if found_scope is None:
                 found_scope = scope_val
+            if pat.pattern == r"\bpenjelasan\s+umum\b":
+                is_penjelasan_umum = True
             rem = (rem[: m.start()] + " " + rem[m.end() :]).strip()
+    # Preserve omnibus/amendment order: "Pasal X ... dalam Pasal Y angka Z" -> "Pasal Y angka Z > Pasal X ..."
+    m_dalam = re.match(r"^(pasal\s+.+?)\s+\bdalam\b\s+(pasal\s+.+)$", rem, re.IGNORECASE)
+    if m_dalam:
+        rem = f"{m_dalam.group(2).strip()} > {m_dalam.group(1).strip()}"
     # Strip benign connecting Indonesian prepositions between provision and statute
     rem = re.sub(r"\b(?:dari|atas|pada|dalam|di)\b", " ", rem, flags=re.IGNORECASE)
     rem = re.sub(r"\s+", " ", rem).strip(" ,.-")
-    return found_scope, rem
+    return found_scope, rem, is_penjelasan_umum
 
 
 def _canonicalize_number(instrument_type: str, num_raw: str) -> str:
@@ -1028,21 +1408,100 @@ def normalize_citation(raw: str) -> CanonicalCitation:
     instrument_type: str | None = None
     number: str | None = None
     year: int | None = None
+    issuing_body: str | None = None
 
-    for pat, code in _COMPILED_TYPE_PATTERNS:
-        m = pat.search(stripped)
-        if m:
-            anchor_span = m.span()
-            instrument_type = code
-            num_raw = m.group("num_pbi") or m.group("num_mid") or m.group("num_th") or m.group("num_sl")
-            year_raw = m.group("year_pbi") or m.group("year_mid") or m.group("year_th") or m.group("year_sl")
-            year = int(year_raw)
-            if year < 1800 or year > 2100:
-                raise CitationNormalizationError(
-                    "unparseable", f"Out-of-range year {year} in {raw!r}", raw
+    m_prp = _UU_PRP_PATTERN.search(stripped)
+    if m_prp:
+        anchor_span = m_prp.span()
+        instrument_type = "PERPPU"
+        year = int(m_prp.group("year"))
+        if year < 1800 or year > 2100:
+            raise CitationNormalizationError(
+                "unparseable", f"Out-of-range year {year} in {raw!r}", raw
+            )
+        number = _canonicalize_number("PERPPU", m_prp.group("num"))
+
+    if anchor_span is None:
+        for pat, code in _COMPILED_TYPE_PATTERNS:
+            m = pat.search(stripped)
+            if m:
+                if m.group("num_bi_se") and code != "SE":
+                    continue
+                anchor_span = m.span()
+                instrument_type = code
+                num_group = (
+                    "num_pbi"
+                    if m.group("num_pbi")
+                    else (
+                        "num_bi_se"
+                        if m.group("num_bi_se")
+                        else (
+                            "num_mid"
+                            if m.group("num_mid")
+                            else ("num_th" if m.group("num_th") else "num_sl")
+                        )
+                    )
                 )
-            number = _canonicalize_number(code, num_raw)
-            break
+                num_raw = m.group(num_group)
+                year_raw = (
+                    m.group("year_pbi")
+                    or m.group("year_bi_se")
+                    or m.group("year_mid")
+                    or m.group("year_th")
+                    or m.group("year_sl")
+                )
+                year = int(year_raw)
+                if year < 1800 or year > 2100:
+                    raise CitationNormalizationError(
+                        "unparseable", f"Out-of-range year {year} in {raw!r}", raw
+                    )
+                prefix_text = stripped[m.start() : m.start(num_group)]
+                lead_num = _canonicalize_number(code, num_raw)
+                if code == "SE":
+                    mid_bi_se = m.group("mid_bi_se")
+                    mid_code = m.group("mid_code")
+                    if mid_bi_se:
+                        number = f"{lead_num}/{mid_bi_se.upper()}/{year}"
+                    elif mid_code:
+                        number = f"{lead_num}/{mid_code.upper()}/{year}"
+                    else:
+                        agency = _extract_se_agency(prefix_text)
+                        number = f"{lead_num}/{agency}/{year}" if agency else lead_num
+                else:
+                    number = lead_num
+                    if code == "PMK" and not re.search(r"pmk\.\d", m.group(0), re.IGNORECASE):
+                        mk_paren = re.match(
+                            r"^\s*\(\s*(?:mahkamah\s+konstitusi|mk)(?:\s+(?:ri|republik\s+indonesia))?\s*\)",
+                            stripped[anchor_span[1] :],
+                            re.IGNORECASE,
+                        )
+                        if mk_paren:
+                            instrument_type = "PERATURAN_MK"
+                            anchor_span = (anchor_span[0], anchor_span[1] + mk_paren.end())
+                    issuing_body = _extract_issuing_body(instrument_type, prefix_text)
+                break
+
+    if anchor_span is None:
+        for bpat, bcode, bmode in _BARE_COMPOSITE_PATTERNS:
+            m = bpat.search(stripped)
+            if m:
+                anchor_span = m.span()
+                instrument_type = bcode
+                year = int(m.group("year"))
+                if year < 1800 or year > 2100:
+                    raise CitationNormalizationError(
+                        "unparseable", f"Out-of-range year {year} in {raw!r}", raw
+                    )
+                lead_num = _canonicalize_number(bcode, m.group("num"))
+                if bmode == "seojk_slug":
+                    number = f"{lead_num}/SEOJK.{m.group('unit')}/{year}"
+                elif bmode == "sema_slug":
+                    number = f"{lead_num}/SEMA/{year}"
+                elif bmode == "se_mid":
+                    number = f"{lead_num}/{m.group('mid').upper()}/{year}"
+                else:
+                    number = lead_num
+                break
 
     if anchor_span is None:
         for apat, _akey, (atype, anum, ayear) in _SORTED_ALIAS_PATTERNS:
@@ -1079,8 +1538,8 @@ def normalize_citation(raw: str) -> CanonicalCitation:
     right_raw = stripped[anchor_span[1] :].strip(" ,.-")
 
     # Reject if another statute/instrument appears in leftover text (e.g. "UU 11/2008 dan UU 1/2024")
-    left_scope, left_rem = _extract_scope_and_clean(left_raw)
-    right_scope, right_rem = _extract_scope_and_clean(right_raw)
+    left_scope, left_rem, left_umum = _extract_scope_and_clean(left_raw)
+    right_scope, right_rem, right_umum = _extract_scope_and_clean(right_raw)
 
     if left_scope and right_scope and left_scope != right_scope:
         raise CitationNormalizationError(
@@ -1089,6 +1548,7 @@ def normalize_citation(raw: str) -> CanonicalCitation:
             raw,
         )
     section_scope = left_scope or right_scope or "body"
+    is_penjelasan_umum = left_umum or right_umum
 
     if left_rem and right_rem:
         raise CitationNormalizationError(
@@ -1097,7 +1557,15 @@ def normalize_citation(raw: str) -> CanonicalCitation:
             raw,
         )
     prov_text = left_rem or right_rem
-    provision_path = _parse_provision_path(prov_text, raw) if prov_text else None
+    if (
+        is_penjelasan_umum
+        and prov_text
+        and not re.search(r"\bpasal\b", prov_text, re.IGNORECASE)
+        and _PENJELASAN_UMUM_SUBCLAUSE_RE.fullmatch(re.sub(r"\s+", " ", prov_text).strip(" ,.-"))
+    ):
+        provision_path = None
+    else:
+        provision_path = _parse_provision_path(prov_text, raw) if prov_text else None
 
     return CanonicalCitation(
         jurisdiction="id",
@@ -1106,4 +1574,5 @@ def normalize_citation(raw: str) -> CanonicalCitation:
         year=year,
         section_scope=section_scope,
         provision_path=provision_path,
+        issuing_body=issuing_body,
     )
