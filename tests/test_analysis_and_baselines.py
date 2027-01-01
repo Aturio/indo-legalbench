@@ -276,9 +276,14 @@ def test_metrics_pass_cost_abstention_and_stat_tests() -> None:
 
     # Wilson CI, bootstrap CI (task_type & statute clustering)
     w0 = wilson_ci(0, 10)
+    w0_12 = wilson_ci(0, 12)
+    w10 = wilson_ci(10, 10)
     w8 = wilson_ci(8, 10)
     w_empty = wilson_ci(0, 0)
-    assert w0.ci_low == 0.0 and 0.0 < w8.ci_low < w8.estimate < w8.ci_high < 1.0 and w_empty.estimate == 0.0
+    assert w0.ci_low == 0.0
+    assert w0_12.ci_low == 0.0
+    assert w10.ci_high == 1.0
+    assert 0.0 < w8.ci_low < w8.estimate < w8.ci_high < 1.0 and w_empty.estimate == 0.0
 
     icc_trials: list[TrialRecord] = []
     for s in range(6):

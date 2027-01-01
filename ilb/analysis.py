@@ -319,8 +319,8 @@ def wilson_ci(
     margin = (z * math.sqrt((p * (1.0 - p) + z2 / (4.0 * n)) / n)) / denom
     return ConfidenceInterval(
         estimate=p,
-        ci_low=max(0.0, center - margin),
-        ci_high=min(1.0, center + margin),
+        ci_low=0.0 if k == 0.0 else max(0.0, center - margin),
+        ci_high=1.0 if k == n else min(1.0, center + margin),
         n_resamples=0,
         seed=0,
     )
