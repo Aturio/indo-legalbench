@@ -5,7 +5,7 @@ services:
         condition: service_healthy
     networks: [vanilla_rag_internal]
   vanilla-rag-mcp:
-    image: ghcr.io/aturio/indo-legalbench-vanilla-rag@sha256:978176a7ffe5aa0d7c1ab7972d5a2c978b3333ff08682d6debaf011d3c134fa5
+    image: ghcr.io/aturio/indo-legalbench-vanilla-rag@sha256:34b6df1096a0ab5a51c60ccccf96dd14fdb8f05ef6442bdbdb5f33605b53375d
     expose: ["8000"]
     networks: [vanilla_rag_internal]
     healthcheck:

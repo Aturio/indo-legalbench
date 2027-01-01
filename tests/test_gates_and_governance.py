@@ -224,7 +224,10 @@ def test_gate_tfidf_leakage_parameterized(mode: str) -> None:
             for i, p in enumerate(base)
         ]
         rep = gate_tfidf_leakage(specs, max_auc=0.65, max_acc=0.65)
-        assert rep.passed is True
+        assert all(p["passed"] for p in rep.metrics["probes"].values())
+        assert [f.code for f in rep.findings if f.severity.value == "error"] == [
+            "exact_duplicate_prompts"
+        ]
     elif mode == "lexical_leak":
         specs = [
             _make_spec(f"nt-{i}", prompt=f"Jelaskan status keberlakuan ketentuan Pasal {i} pajak daerah.")
@@ -528,9 +531,15 @@ def test_live_canary_vault_refusal_bearer_env_and_blind_lawyer_packets(
         out_dir = tmp_path / out_name
         p_rep = build_blind_audit_workbook(vault_specs_dir=src_dir, mcp_checkpoints=[cp1], output_dir=out_dir, n_total=4)
         assert p_rep.passed is True and p_rep.metrics["n_selected"] == 4
-        wb = (out_dir / "audit_workbook.csv").read_text(encoding="utf-8")
+        assert p_rep.metrics["stage1_disclosure_clean"] is True
+        wb = (out_dir / "rater_a_packet" / "stage1_blind_worksheet.csv").read_text(encoding="utf-8")
         assert "all_3_fail" not in wb and "syn-item-" not in wb
-        assert (out_dir / "rater_a.jsonl").is_file() and (out_dir / "rater_b.jsonl").is_file()
+        assert "oracle_expected" not in wb and "citations_to_verify" not in wb
+        assert "task_type" not in wb and "prompt_style" not in wb
+        assert (out_dir / "rater_a_packet" / "rater_a_responses.jsonl").is_file()
+        assert (out_dir / "rater_b_packet" / "rater_b_responses.jsonl").is_file()
+        assert (out_dir / "_adjudication_key.json").is_file()
+        assert (out_dir / "stage2_adjudication_packet" / "adjudication_worksheet.jsonl").is_file()
 
     kit_rep = build_rubric_calibration_kit(public_dev_specs_dir=specs_src, output_dir=tmp_path / "kit")
     assert kit_rep.passed is True and (tmp_path / "kit" / "RUBRIC_AUTHORING_GUIDE.md").is_file()

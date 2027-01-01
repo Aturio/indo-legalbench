@@ -835,7 +835,9 @@ def create_mcp_server(snapshot_path: str | Path | None = None, *, mirror: Vanill
 
     if mirror is None:
         default_db = Path(__file__).resolve().parents[1] / "data" / "vanilla_rag_snapshot.sqlite"
-        mirror = VanillaRagMirror(snapshot_path or os.environ.get("VANILLA_RAG_DB_PATH") or os.environ.get("STRONG_RAG_DB_PATH") or os.environ.get("RAG_DB_PATH") or default_db)
+        resolved = Path(snapshot_path or os.environ.get("VANILLA_RAG_DB_PATH") or os.environ.get("STRONG_RAG_DB_PATH") or os.environ.get("RAG_DB_PATH") or default_db)
+        _verify_expected_sha256(resolved, os.environ.get("EXPECTED_VANILLA_RAG_SHA256"))
+        mirror = VanillaRagMirror(resolved)
     mcp = FastMCP(name="vanilla-rag-mcp", instructions=SERVER_INSTRUCTIONS)
     ro = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
 
@@ -878,12 +880,35 @@ def create_mcp_server(snapshot_path: str | Path | None = None, *, mirror: Vanill
     return mcp
 
 
+def _verify_expected_sha256(path: Path, expected_sha256: str | None) -> None:
+    expected = (expected_sha256 or "").strip().lower()
+    require_flag = os.environ.get("REQUIRE_VANILLA_RAG_SHA256", "").strip().lower() in ("1", "true", "yes")
+    if not expected:
+        if require_flag or "EXPECTED_VANILLA_RAG_SHA256" in os.environ:
+            raise RuntimeError(
+                "EXPECTED_VANILLA_RAG_SHA256 is required (empty/missing) while REQUIRE_VANILLA_RAG_SHA256 or EXPECTED_VANILLA_RAG_SHA256 env is set."
+            )
+        return
+    import hashlib
+
+    if not path.is_file():
+        raise FileNotFoundError(f"Expected RAG snapshot not found: {path}")
+    with path.open("rb") as fh:
+        actual = hashlib.file_digest(fh, "sha256").hexdigest().lower()
+    if actual != expected:
+        raise RuntimeError(
+            f"Vanilla RAG snapshot SHA-256 mismatch for {path}: "
+            f"expected {expected}, got {actual}"
+        )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Vanilla Corpus RAG MCP server")
     parser.add_argument("--build-stripped-db", dest="build_from", help="Source retrieval_snapshot.sqlite path")
     parser.add_argument("--out", dest="out", help="Output stripped RAG SQLite path (with --build-stripped-db)")
     parser.add_argument("--overwrite", action="store_true", help="Overwrite existing output DB when building")
     parser.add_argument("--db", dest="db", help="Stripped RAG SQLite path to serve")
+    parser.add_argument("--expected-sha256", dest="expected_sha256", default=os.environ.get("EXPECTED_VANILLA_RAG_SHA256"))
     parser.add_argument("--host", default=os.environ.get("MCP_HOST", "0.0.0.0"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("MCP_PORT", "8000")))
     args = parser.parse_args()
@@ -892,7 +917,10 @@ def main() -> None:
             parser.error("--out is required when using --build-stripped-db")
         print(json.dumps(build_stripped_rag_db(args.build_from, args.out, overwrite=args.overwrite), ensure_ascii=False))
         return
-    create_mcp_server(snapshot_path=args.db).run(transport="streamable-http", host=args.host, port=args.port, path="/mcp")
+    default_db = Path(__file__).resolve().parents[1] / "data" / "vanilla_rag_snapshot.sqlite"
+    resolved_db = Path(args.db or os.environ.get("VANILLA_RAG_DB_PATH") or os.environ.get("STRONG_RAG_DB_PATH") or os.environ.get("RAG_DB_PATH") or default_db)
+    _verify_expected_sha256(resolved_db, args.expected_sha256)
+    create_mcp_server(snapshot_path=resolved_db).run(transport="streamable-http", host=args.host, port=args.port, path="/mcp")
 
 
 if __name__ == "__main__":

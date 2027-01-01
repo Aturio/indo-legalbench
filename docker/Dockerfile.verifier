@@ -5,18 +5,22 @@
 
 FROM python:3.12-slim
 
+ARG EXPECTED_CATALOG_SHA256=""
+
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PYTHONPATH=/opt/indo-legalbench \
-    INDO_LEGALBENCH_CATALOG_PATH=/data/identity_catalog.sqlite
+    INDO_LEGALBENCH_CATALOG_PATH=/data/identity_catalog.sqlite \
+    EXPECTED_CATALOG_SHA256="${EXPECTED_CATALOG_SHA256}" \
+    REQUIRE_CATALOG_SHA256=1
 
 RUN mkdir -p /app /data /opt/indo-legalbench /logs/verifier \
     && pip install --no-cache-dir \
-    "pydantic>=2.8,<3.0" \
-    "pytest>=8.0,<9.0"
+    "pydantic==2.14.4" \
+    "pytest==9.2.0"
 
 WORKDIR /opt/indo-legalbench
 
 COPY ilb /opt/indo-legalbench/ilb
-COPY data/identity_catalog.sqlite /data/identity_catalog.sqlite
+COPY identity_catalog.sqlite /data/identity_catalog.sqlite

@@ -5,7 +5,7 @@ services:
         condition: service_healthy
     networks: [mcp_internal]
   pasal-mcp:
-    image: ghcr.io/aturio/indo-legalbench-mcp@sha256:38a2e4c3cc06177ed72d55bc2dd465260653865c287157ef1fbea156a0d0cf65
+    image: ghcr.io/aturio/indo-legalbench-mcp@sha256:859bb85acb60c10394f26549c896e3ee8a4539a66bef1756fc11a3212afd7b01
     expose: ["8000"]
     networks: [mcp_internal]
     healthcheck:
